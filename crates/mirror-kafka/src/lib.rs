@@ -48,7 +48,13 @@ pub struct KafkaConnection {
 }
 
 /// Properties whose values `Debug` does not show.
-const SECRET_PROPERTIES: &[&str] = &["sasl.password", "ssl.key.password", "ssl.key.pem"];
+const SECRET_PROPERTIES: &[&str] = &[
+    "sasl.password",
+    "sasl.oauthbearer.client.secret",
+    "ssl.key.password",
+    "ssl.key.pem",
+    "ssl.keystore.password",
+];
 
 impl KafkaConnection {
     /// A `PLAINTEXT` connection to `bootstrap_servers`.

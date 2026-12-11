@@ -183,13 +183,14 @@ impl SecuredKafkaStack {
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
-    /// The authorizer's denials so far, one line each.
+    /// The authorizer's denials so far, one line each, oldest first: the
+    /// image rotates its log every hour.
     pub async fn authorizer_denials(&self) -> Result<Vec<String>> {
         let log = self
             .exec(&[
                 "bash",
                 "-c",
-                "cat /opt/kafka/logs/kafka-authorizer.log 2>/dev/null || true",
+                "cat $(ls -tr /opt/kafka/logs/kafka-authorizer.log* 2>/dev/null) 2>/dev/null || true",
             ])
             .await?;
         Ok(log
