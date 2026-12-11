@@ -166,6 +166,24 @@
         "bootstrap-servers": {
           "type": "string"
         },
+        "security": {
+          "description": "How the consumer authenticates and encrypts. Omitted: `PLAINTEXT`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KafkaSecurity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "client-rack": {
+          "description": "librdkafka's `client.rack`: the zone the consumer runs in, so a\nbroker with a rack-aware replica selector (KIP-392) lets it fetch\nfrom an in-sync replica in the same zone. Empty or omitted: not\nsent, and the consumer fetches from the leader. Meant for env\ninterpolation from the pod's zone, `client-rack: ${POD_ZONE:-}`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "group-id": {
           "description": "The consumer group the mirror commits its progress to (default\n`mirror-v3-<mirror name>`): consumer-group lag for monitoring,\nand for a notify mirror the point re-delivery resumes from after\na restart. Destination positions never come from it. Two mirrors\nmay not commit one group for the same topic and partition.",
           "type": [
@@ -178,6 +196,79 @@
       "additionalProperties": false,
       "required": [
         "bootstrap-servers"
+      ]
+    },
+    "KafkaSecurity": {
+      "description": "Authentication and encryption of a Kafka client, as librdkafka's\n`security.protocol`, `sasl.*` and `ssl.ca.pem`. Secrets are named by\nthe environment variables that hold them, as S3 credentials are, so\nthe config holds no secret and a PEM or password needs no YAML\nquoting. The values of a client Secret map onto it without code:\n\n```yaml\nsecurity:\n  protocol: ${KAFKA_SECURITY_PROTOCOL}   # PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL\n  sasl:\n    mechanism: SCRAM-SHA-512\n    username-env: KAFKA_USERNAME\n    password-env: KAFKA_PASSWORD\n  ca-pem-env: KAFKA_CA_PEM              # may be unset: then the system's CAs\n```",
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "description": "librdkafka's `security.protocol`.",
+          "$ref": "#/$defs/SecurityProtocol"
+        },
+        "sasl": {
+          "description": "Required with `SASL_PLAINTEXT` and `SASL_SSL`, refused with the\nothers.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KafkaSasl"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ca-pem-env": {
+          "description": "Name of the environment variable holding the PEM certificates the\nclient trusts for the brokers' TLS certificates (`ssl.ca.pem`).\nUnset or empty: the system's CA certificates. Used with `SSL` and\n`SASL_SSL` only, so one config serves a cluster with TLS and one\nwithout, where the variable comes from an optional Secret key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "protocol"
+      ]
+    },
+    "SecurityProtocol": {
+      "description": "librdkafka's `security.protocol` values.",
+      "type": "string",
+      "enum": [
+        "PLAINTEXT",
+        "SSL",
+        "SASL_PLAINTEXT",
+        "SASL_SSL"
+      ]
+    },
+    "KafkaSasl": {
+      "type": "object",
+      "properties": {
+        "mechanism": {
+          "description": "librdkafka's `sasl.mechanism`. Defaults to `SCRAM-SHA-512`.",
+          "$ref": "#/$defs/SaslMechanism",
+          "default": "SCRAM-SHA-512"
+        },
+        "username-env": {
+          "description": "Name of the environment variable holding the user name.",
+          "type": "string"
+        },
+        "password-env": {
+          "description": "Name of the environment variable holding the password.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "username-env",
+        "password-env"
+      ]
+    },
+    "SaslMechanism": {
+      "type": "string",
+      "enum": [
+        "SCRAM-SHA-512",
+        "SCRAM-SHA-256",
+        "PLAIN"
       ]
     },
     "Destination": {
@@ -196,6 +287,17 @@
             "bootstrap-servers": {
               "description": "`bootstrap.servers` for the destination cluster.",
               "type": "string"
+            },
+            "security": {
+              "description": "How the producer authenticates and encrypts. Omitted: `PLAINTEXT`.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/KafkaSecurity"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "topic": {
               "description": "Destination topic name. Defaults to the enclosing mirror's\n`topic` (i.e. same-name mirroring to a different broker).\nOverride when the destination topic is named differently from\nthe source.",

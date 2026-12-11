@@ -175,7 +175,10 @@ fn consume_all(bootstrap: &str, topic: &str) -> Result<Vec<Consumed>> {
 }
 
 fn high_watermark(bootstrap: &str, topic: &str) -> Result<i64> {
-    Ok(mirror_kafka::fetch_high_watermark(bootstrap, topic, 0, Duration::from_secs(10))? as i64)
+    Ok(
+        mirror_kafka::fetch_high_watermark(&bootstrap.into(), topic, 0, Duration::from_secs(10))?
+            as i64,
+    )
 }
 
 fn topic_exists(bootstrap: &str, topic: &str) -> Result<bool> {
@@ -336,7 +339,7 @@ async fn follow(brokers: &Brokers) {
     produce_numbered(&brokers.source, &source_topic, 50, 15).await;
     let mut source = chain_source(root.path(), &source_topic).await;
     let last = mirror_kafka::read_record_at(
-        &brokers.target,
+        &(&brokers.target).into(),
         &target_topic,
         0,
         49,
@@ -544,7 +547,7 @@ async fn max_message_bytes(brokers: &Brokers) {
     .unwrap();
     assert_eq!(
         mirror_kafka::fetch_max_message_bytes(
-            &brokers.target,
+            &(&brokers.target).into(),
             &target_topic,
             Duration::from_secs(10)
         )

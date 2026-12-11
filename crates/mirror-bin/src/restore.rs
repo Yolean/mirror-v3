@@ -338,14 +338,14 @@ impl Backup<'_> {
             .await
             .context("reading the target's high watermark")?;
         if at > 0 {
-            let (bootstrap, topic, partition) = (
-                target.bootstrap_servers.clone(),
+            let (conn, topic, partition) = (
+                mirror_kafka::KafkaConnection::new(target.bootstrap_servers.clone()),
                 target.topic.clone(),
                 self.source.partition,
             );
             let last = tokio::task::spawn_blocking(move || {
                 mirror_kafka::read_record_at(
-                    &bootstrap,
+                    &conn,
                     &topic,
                     partition,
                     at - 1,

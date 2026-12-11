@@ -96,7 +96,7 @@ The image runs as `nonroot`. The binary needs no extra capabilities.
 
 ## Dependencies of note
 
-- **`rdkafka`** (Phase 1+): librdkafka bindings, built from source with CMake (`cmake-build`). The build packages are in README.md, "Development on Ubuntu", the same set the Dockerfile's builder installs.
+- **`rdkafka`** (Phase 1+): librdkafka bindings, built from source with CMake (`cmake-build`). The build packages are in README.md, "Development on Ubuntu", the same set the Dockerfile's builder installs. The `ssl` feature links OpenSSL dynamically for TLS and SASL SCRAM (`security` on Kafka sources and destinations); `mirror_kafka::KafkaConnection` carries a cluster's bootstrap and those properties to every client, so a new client must start from `KafkaConnection::client_config`, not from `ClientConfig::new()`.
 - **`object_store`** (Phase 3+): one trait covers `LocalFileSystem` + `AmazonS3`. `PutMode::Create` is the preferred atomicity primitive; fall back to scan-validate on backends that ignore it.
 - **`schemars`** v1: derive macro + `schema_for!`. Always re-run `xtask gen-schema` after touching structs.
 

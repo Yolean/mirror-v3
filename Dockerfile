@@ -3,8 +3,8 @@
 # Multi-stage build for the mirror-v3 binary. Builder uses Debian
 # bookworm with the Rust toolchain pinned by rust-toolchain.toml.
 # Runtime is gcr.io/distroless/cc-debian12, which carries glibc +
-# libgcc + libstdc++ — enough for our dynamically-linked binary and,
-# in later phases, librdkafka.
+# libgcc + libstdc++ and OpenSSL's libssl3: enough for our
+# dynamically-linked binary with librdkafka.
 #
 # Both stages are digest-pinned (tag kept for readability). To
 # update: `crane digest <image>:<tag>` and bump both stages
@@ -14,12 +14,14 @@ FROM docker.io/library/rust:1-bookworm@sha256:7d0723df719e7f213b69dc7c8c595985c3
 # rdkafka builds librdkafka from source with cmake (`cmake-build`) and
 # links it statically, with zlib (`libz-static`) and zstd (`zstd`,
 # built by zstd-sys) for gzip- and zstd-compressed topics; snappy and
-# lz4 are librdkafka's own. Without TLS or SASL features the binary
-# needs only glibc and libgcc at runtime (distroless/cc). The headers
-# below are what librdkafka 2.12's CMake insists on finding (it probes
-# libcurl for OIDC whatever WITH_CURL says); cmake drives the build,
-# g++/make compile, pkg-config discovers. Keep this list aligned with
-# .github/workflows/ci.yaml's LIBRDKAFKA_BUILD_DEPS.
+# lz4 are librdkafka's own. TLS and SASL SCRAM come from OpenSSL
+# (`ssl`), linked dynamically: at runtime the binary needs glibc,
+# libgcc and libssl3/libcrypto3, all in distroless/cc-debian12, whose
+# Debian release matches the builder's. The headers below are what
+# librdkafka 2.12's CMake insists on finding (it probes libcurl for
+# OIDC whatever WITH_CURL says; it is not linked); cmake drives the
+# build, g++/make compile, pkg-config discovers. Keep this list
+# aligned with .github/workflows/ci.yaml's LIBRDKAFKA_BUILD_DEPS.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         cmake g++ make pkg-config \

@@ -38,7 +38,7 @@ use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::statistics::Statistics;
 use rdkafka::util::Timeout;
 
-use crate::{build_headers, KafkaError};
+use crate::{build_headers, KafkaConnection, KafkaError};
 
 /// Records sent and not yet acknowledged, at most. librdkafka's own
 /// queue holds 100000 by default; this keeps memory bounded well below
@@ -75,12 +75,11 @@ const REQUEST_OVERHEAD: u64 = 64 * 1024;
 /// is the size librdkafka counted. `message.max.bytes`, librdkafka's
 /// limit on a request and on a single record, must leave room for that
 /// batch.
-fn restore_producer_config(bootstrap_servers: &str, max_message_bytes: u64) -> ClientConfig {
+fn restore_producer_config(conn: &KafkaConnection, max_message_bytes: u64) -> ClientConfig {
     let batch_size = max_message_bytes.min(i32::MAX as u64);
     let request_size = (batch_size + REQUEST_OVERHEAD).clamp(1_000_000, 1_000_000_000);
-    let mut cfg = ClientConfig::new();
-    cfg.set("bootstrap.servers", bootstrap_servers)
-        .set("enable.idempotence", "true")
+    let mut cfg = conn.client_config();
+    cfg.set("enable.idempotence", "true")
         .set("enable.gapless.guarantee", "true")
         .set("acks", "all")
         .set("max.in.flight.requests.per.connection", "5")
@@ -97,12 +96,12 @@ fn restore_producer_config(bootstrap_servers: &str, max_message_bytes: u64) -> C
 /// from the broker default; if a broker leaves it out, the broker's
 /// `message.max.bytes` is that default.
 pub async fn fetch_max_message_bytes(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     topic: &str,
     timeout: Duration,
 ) -> Result<u64, KafkaError> {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
+    let admin: AdminClient<DefaultClientContext> = conn
+        .client_config()
         .create()
         .map_err(|e| KafkaError::Init(e.to_string()))?;
     let opts = AdminOptions::new().request_timeout(Some(timeout));
@@ -112,10 +111,10 @@ pub async fn fetch_max_message_bytes(
     if let Some(value) = described.get("max.message.bytes") {
         return parse_bytes(topic, "max.message.bytes", value.value.as_deref());
     }
-    let (bootstrap, name) = (bootstrap.to_string(), topic.to_string());
+    let (conn, name) = (conn.clone(), topic.to_string());
     let broker = tokio::task::spawn_blocking(move || -> Result<i32, KafkaError> {
-        let consumer: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", &bootstrap)
+        let consumer: BaseConsumer = conn
+            .client_config()
             .create()
             .map_err(|e| KafkaError::Init(e.to_string()))?;
         let md = consumer
@@ -230,7 +229,7 @@ impl ClientContext for StatsContext {
 
 pub struct RestoreProducer {
     producer: FutureProducer<StatsContext>,
-    bootstrap_servers: String,
+    connection: KafkaConnection,
     topic: String,
     partition: i32,
     keys: ColumnType,
@@ -248,24 +247,23 @@ impl RestoreProducer {
     /// (and logged). `keys` and `values` are the mirror's column types,
     /// which every key and value must satisfy before it is sent.
     pub async fn open(
-        bootstrap_servers: impl Into<String>,
+        connection: impl Into<KafkaConnection>,
         topic: impl Into<String>,
         partition: i32,
         keys: ColumnType,
         values: ColumnType,
     ) -> Result<Self, KafkaError> {
-        let bootstrap_servers = bootstrap_servers.into();
+        let connection = connection.into();
         let topic = topic.into();
         let max_message_bytes =
-            fetch_max_message_bytes(&bootstrap_servers, &topic, crate::DEFAULT_WATERMARK_TIMEOUT)
-                .await?;
+            fetch_max_message_bytes(&connection, &topic, crate::DEFAULT_WATERMARK_TIMEOUT).await?;
         tracing::info!(
             topic = %topic,
             max_message_bytes,
             "batches are limited to the topic's max.message.bytes"
         );
         Self::with_max_message_bytes(
-            bootstrap_servers,
+            connection,
             topic,
             partition,
             keys,
@@ -276,26 +274,26 @@ impl RestoreProducer {
 
     /// [`Self::open`] with the topic's `max.message.bytes` given.
     pub fn with_max_message_bytes(
-        bootstrap_servers: impl Into<String>,
+        connection: impl Into<KafkaConnection>,
         topic: impl Into<String>,
         partition: i32,
         keys: ColumnType,
         values: ColumnType,
         max_message_bytes: u64,
     ) -> Result<Self, KafkaError> {
-        let bootstrap_servers = bootstrap_servers.into();
+        let connection = connection.into();
         let topic = topic.into();
         let stats = Arc::new(BatchStats {
             topic: topic.clone(),
             ..BatchStats::default()
         });
         let producer: FutureProducer<StatsContext> =
-            restore_producer_config(&bootstrap_servers, max_message_bytes)
+            restore_producer_config(&connection, max_message_bytes)
                 .create_with_context(StatsContext(Arc::clone(&stats)))
                 .map_err(|e| KafkaError::Init(e.to_string()))?;
         Ok(Self {
             producer,
-            bootstrap_servers,
+            connection,
             topic,
             partition,
             keys,
@@ -352,12 +350,12 @@ impl RestoreProducer {
 impl RestoreTarget for RestoreProducer {
     /// The partition's high watermark, from the broker.
     async fn high_watermark(&mut self) -> Result<u64, String> {
-        let bootstrap = self.bootstrap_servers.clone();
+        let conn = self.connection.clone();
         let topic = self.topic.clone();
         let partition = self.partition;
         let timeout = self.watermark_timeout;
         tokio::task::spawn_blocking(move || {
-            crate::fetch_high_watermark(&bootstrap, &topic, partition, timeout)
+            crate::fetch_high_watermark(&conn, &topic, partition, timeout)
         })
         .await
         .map_err(|e| format!("join: {e}"))?
@@ -551,7 +549,7 @@ mod tests {
 
     #[test]
     fn restore_produces_idempotently_with_retries_and_batching() {
-        let native = super::restore_producer_config("localhost:9092", 1_000_012)
+        let native = super::restore_producer_config(&"localhost:9092".into(), 1_000_012)
             .create_native_config()
             .expect("native config");
         let get = |k: &str| native.get(k).unwrap();
@@ -574,7 +572,7 @@ mod tests {
             (1_048_576, "1048576", "1114112"),
             (10_485_760, "10485760", "10551296"),
         ] {
-            let cfg = super::restore_producer_config("localhost:9092", limit);
+            let cfg = super::restore_producer_config(&"localhost:9092".into(), limit);
             let native = cfg.create_native_config().expect("native config");
             assert_eq!(native.get("batch.size").unwrap(), batch, "{limit}");
             assert_eq!(native.get("message.max.bytes").unwrap(), request, "{limit}");

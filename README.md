@@ -293,6 +293,31 @@ PRAGMA add_parquet_key('k1', '<base64 of the key>');
 SELECT * FROM read_parquet('s3://bucket/userstate/0/*.k-k1.parquet', encryption_config = {footer_key: 'k1'});
 ```
 
+A Kafka source or destination without `security` connects with `PLAINTEXT`. On a cluster where clients authenticate with SASL (SCRAM) and connect over TLS, `security` sets librdkafka's `security.protocol`, `sasl.*` and `ssl.ca.pem`. As with S3 keys, the secrets are named by the environment variables that hold them, so the config holds none and needs no quoting for them; the protocol is a plain value, normally interpolated:
+
+```yaml
+    source:
+      bootstrap-servers: ${KAFKA_BOOTSTRAP}
+      group-id: site-a.mirror-v3-ops   # within the credential's group grants
+      client-rack: ${POD_ZONE:-}
+      security:
+        protocol: ${KAFKA_SECURITY_PROTOCOL}   # PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL
+        sasl:
+          mechanism: SCRAM-SHA-512             # the default; or SCRAM-SHA-256, PLAIN
+          username-env: SOURCE_USERNAME
+          password-env: SOURCE_PASSWORD
+        ca-pem-env: KAFKA_CA_PEM
+```
+
+| Key | |
+|---|---|
+| `security.protocol` | Required in `security`. `SASL_PLAINTEXT` and `SASL_SSL` require `sasl`; `PLAINTEXT` and `SSL` refuse it. |
+| `security.sasl.username-env`, `password-env` | Variables holding the credential. Unset or empty is a startup error naming the variable. |
+| `security.ca-pem-env` | Variable holding the PEM certificates to trust for the brokers' certificates. Used with `SSL` and `SASL_SSL` only; unset or empty means the system's CA certificates. So a config serves a cluster with TLS and one without, where the variable comes from an optional Secret key. |
+| `source.client-rack` | librdkafka's `client.rack`, for a broker with a rack-aware replica selector (KIP-392) to let the consumer fetch from a replica in its zone. Empty or omitted: not sent. Sources only: a producer always writes to the leader. |
+
+Each source and destination has its own `security`, so a mirror may read with one credential and write with another, on one cluster or two. Every client of a source (the consumer and its watermark and committed-offset queries) gets the source's settings, and every client of a Kafka destination the destination's. The source's `group-id` defaults to `mirror-v3-<mirror name>`; where a credential is granted only groups with a prefix, set one within it. On a cluster that authorizes requests by ACL, a source credential needs Read and Describe on the source topic and Read on that group, and a destination credential Write and Describe on the destination topic; the watermark queries use no group. [`examples/kafka-sasl-ssl.yaml`](examples/kafka-sasl-ssl.yaml) maps a client Secret per topic (`bootstrap`, `securityProtocol`, `username`, `password`, optional `ca.crt`) through env. `restore`'s target (`--bootstrap-servers`) is `PLAINTEXT`.
+
 More examples: [`examples/`](examples/).
 
 The full schema is committed at [`schemas/mirror-v3.config.schema.json`](schemas/mirror-v3.config.schema.json). Editors with a YAML language server (VS Code's `redhat.vscode-yaml`, Neovim, etc.) pick up the `# yaml-language-server: $schema=…` comment and provide completion + validation as you type.
@@ -335,6 +360,8 @@ for OIDC whatever its options say. On Ubuntu 24.04, the build and test packages 
 sudo apt-get install -y cmake make g++ pkg-config \
   libcurl4-openssl-dev libssl-dev libsasl2-dev libzstd-dev liblz4-dev zlib1g-dev
 ```
+
+librdkafka is built with OpenSSL (rdkafka's `ssl` feature) for TLS and SCRAM, linked dynamically against the system's libssl (`libssl-dev` to build, `libssl3` at runtime, which `distroless/cc-debian12` has).
 
 A container image is built via the multi-stage [`Dockerfile`](Dockerfile) (builder = `rust:1-bookworm`, runtime = `gcr.io/distroless/cc-debian12`):
 

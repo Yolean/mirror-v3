@@ -87,6 +87,15 @@ pub fn spawn_kafka_to_kafka(spec: MirrorSpec) -> Result<MirrorHandle> {
     };
     let snk_cfg = KafkaSinkConfig::new(spec.target_bootstrap, spec.target_topic, spec.partition);
 
+    spawn_kafka_to_kafka_with(src_cfg, snk_cfg)
+}
+
+/// [`spawn_kafka_to_kafka`] with the source's and the sink's config as
+/// given, for clients with properties of their own (security, rack).
+pub fn spawn_kafka_to_kafka_with(
+    src_cfg: KafkaSourceConfig,
+    snk_cfg: KafkaSinkConfig,
+) -> Result<MirrorHandle> {
     let source = KafkaSource::open(src_cfg).context("open KafkaSource")?;
     let sink = KafkaSink::open(snk_cfg).context("open KafkaSink")?;
 

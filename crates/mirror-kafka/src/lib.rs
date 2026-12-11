@@ -33,17 +33,109 @@ pub use restore_producer::{fetch_max_message_bytes, RestoreProducer};
 const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_WATERMARK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Where and how a client reaches a cluster: `bootstrap.servers` and the
+/// librdkafka properties every client of that cluster gets, such as
+/// `security.protocol`, `sasl.*`, `ssl.ca.pem` and `client.rack`. Every
+/// client below starts from [`KafkaConnection::client_config`] and then
+/// sets its own fixed properties, which win over these.
+///
+/// `Debug` shows the property names and hides the values of the secret
+/// ones.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct KafkaConnection {
+    bootstrap_servers: String,
+    properties: Vec<(String, String)>,
+}
+
+/// Properties whose values `Debug` does not show.
+const SECRET_PROPERTIES: &[&str] = &["sasl.password", "ssl.key.password", "ssl.key.pem"];
+
+impl KafkaConnection {
+    /// A `PLAINTEXT` connection to `bootstrap_servers`.
+    pub fn new(bootstrap_servers: impl Into<String>) -> Self {
+        Self {
+            bootstrap_servers: bootstrap_servers.into(),
+            properties: Vec::new(),
+        }
+    }
+
+    /// Add librdkafka properties; a later value for a key replaces an
+    /// earlier one, as in librdkafka.
+    pub fn with_properties(
+        mut self,
+        properties: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.properties.extend(properties);
+        self
+    }
+
+    pub fn bootstrap_servers(&self) -> &str {
+        &self.bootstrap_servers
+    }
+
+    /// `bootstrap.servers` and the properties, for a client to add its own to.
+    pub fn client_config(&self) -> ClientConfig {
+        let mut cfg = ClientConfig::new();
+        cfg.set("bootstrap.servers", &self.bootstrap_servers);
+        for (k, v) in &self.properties {
+            cfg.set(k, v);
+        }
+        cfg
+    }
+}
+
+impl std::fmt::Debug for KafkaConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let props: Vec<(&str, &str)> = self
+            .properties
+            .iter()
+            .map(|(k, v)| {
+                let v = if SECRET_PROPERTIES.contains(&k.as_str()) {
+                    "<redacted>"
+                } else if k == "ssl.ca.pem" {
+                    "<pem>"
+                } else {
+                    v.as_str()
+                };
+                (k.as_str(), v)
+            })
+            .collect();
+        f.debug_struct("KafkaConnection")
+            .field("bootstrap_servers", &self.bootstrap_servers)
+            .field("properties", &props)
+            .finish()
+    }
+}
+
+impl From<&str> for KafkaConnection {
+    fn from(bootstrap_servers: &str) -> Self {
+        Self::new(bootstrap_servers)
+    }
+}
+
+impl From<String> for KafkaConnection {
+    fn from(bootstrap_servers: String) -> Self {
+        Self::new(bootstrap_servers)
+    }
+}
+
+impl From<&String> for KafkaConnection {
+    fn from(bootstrap_servers: &String) -> Self {
+        Self::new(bootstrap_servers.as_str())
+    }
+}
+
 /// Fetch the high watermark for `(topic, partition)` against
-/// `bootstrap`. One-shot; intended for the `status` subcommand and
+/// `conn`. One-shot; intended for the `status` subcommand and
 /// other introspection callers. Sync call — wrap in spawn_blocking
 /// for async contexts.
 pub fn fetch_high_watermark(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     topic: &str,
     partition: i32,
     timeout: Duration,
 ) -> Result<u64, KafkaError> {
-    let (_low, high) = fetch_watermarks(bootstrap, topic, partition, timeout)?;
+    let (_low, high) = fetch_watermarks(conn, topic, partition, timeout)?;
     Ok(high)
 }
 
@@ -53,14 +145,16 @@ pub fn fetch_high_watermark(
 /// (`auto.offset.reset=error`, as for the source: never a silent jump to
 /// another offset). Sync call: wrap in spawn_blocking for async contexts.
 pub fn read_record_at(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     topic: &str,
     partition: i32,
     offset: u64,
     timeout: Duration,
 ) -> Result<Record, KafkaError> {
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
+    // librdkafka assigns only with a group.id, though nothing joins or
+    // commits it.
+    let consumer: BaseConsumer = conn
+        .client_config()
         .set("group.id", "mirror-v3-read-record-noop")
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "error")
@@ -101,16 +195,16 @@ pub fn read_record_at(
 }
 
 /// Fetch the low watermark for `(topic, partition)` against
-/// `bootstrap` — the earliest offset still retained by the broker.
+/// `conn`: the earliest offset still retained by the broker.
 /// Greater than zero on compacted or `delete-records`-trimmed
 /// partitions. Sync call — wrap in spawn_blocking for async contexts.
 pub fn fetch_low_watermark(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     topic: &str,
     partition: i32,
     timeout: Duration,
 ) -> Result<u64, KafkaError> {
-    let (low, _high) = fetch_watermarks(bootstrap, topic, partition, timeout)?;
+    let (low, _high) = fetch_watermarks(conn, topic, partition, timeout)?;
     Ok(low)
 }
 
@@ -123,14 +217,14 @@ pub fn fetch_low_watermark(
 /// pattern so the supervisor can read the per-mirror committed
 /// offset at startup without instantiating a full `KafkaSource`.
 pub fn fetch_committed_offset(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     group_id: &str,
     topic: &str,
     partition: i32,
     timeout: Duration,
 ) -> Result<Option<u64>, KafkaError> {
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
+    let consumer: BaseConsumer = conn
+        .client_config()
         .set("group.id", group_id)
         .set("enable.auto.commit", "false")
         .create()
@@ -170,14 +264,15 @@ fn committed_position(
 }
 
 fn fetch_watermarks(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     topic: &str,
     partition: i32,
     timeout: Duration,
 ) -> Result<(u64, u64), KafkaError> {
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
-        .set("group.id", "mirror-v3-status-noop")
+    // No group.id: a group the credential has no grant for would be a
+    // denied FindCoordinator on a cluster that authorizes requests.
+    let consumer: BaseConsumer = conn
+        .client_config()
         .set("enable.auto.commit", "false")
         .create()
         .map_err(|e| KafkaError::Init(e.to_string()))?;
@@ -229,9 +324,9 @@ const WATERMARK_CLIENT_MAX_ERRORS_PER_DRAIN: usize = 100;
 impl WatermarkClient {
     /// Creating the client does not connect: librdkafka connects in the
     /// background, and the first query waits for it.
-    pub fn new(bootstrap: &str) -> Result<Self, KafkaError> {
-        let consumer: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", bootstrap)
+    pub fn new(conn: &KafkaConnection) -> Result<Self, KafkaError> {
+        let consumer: BaseConsumer = conn
+            .client_config()
             .set("enable.auto.commit", "false")
             .create()
             .map_err(|e| KafkaError::Init(e.to_string()))?;
@@ -295,7 +390,7 @@ fn watermark(w: i64, topic: &str, partition: i32) -> Result<u64, KafkaError> {
 
 #[derive(Debug, Clone)]
 pub struct KafkaSourceConfig {
-    pub bootstrap_servers: String,
+    pub connection: KafkaConnection,
     pub group_id: String,
     pub topic: String,
     pub partition: i32,
@@ -304,13 +399,13 @@ pub struct KafkaSourceConfig {
 
 impl KafkaSourceConfig {
     pub fn new(
-        bootstrap_servers: impl Into<String>,
+        connection: impl Into<KafkaConnection>,
         group_id: impl Into<String>,
         topic: impl Into<String>,
         partition: i32,
     ) -> Self {
         Self {
-            bootstrap_servers: bootstrap_servers.into(),
+            connection: connection.into(),
             group_id: group_id.into(),
             topic: topic.into(),
             partition,
@@ -321,7 +416,7 @@ impl KafkaSourceConfig {
 
 pub struct KafkaSource {
     consumer: Arc<StreamConsumer>,
-    bootstrap_servers: String,
+    connection: KafkaConnection,
     group_id: String,
     topic: String,
     partition: i32,
@@ -345,10 +440,9 @@ pub struct KafkaSource {
 /// unnoticed. The legacy Java worker used `earliest`; it also failed
 /// whenever the destination did not match, which a hole-tolerant
 /// destination no longer does.
-fn consumer_config(bootstrap_servers: &str, group_id: &str) -> ClientConfig {
-    let mut cfg = ClientConfig::new();
-    cfg.set("bootstrap.servers", bootstrap_servers)
-        .set("group.id", group_id)
+fn consumer_config(conn: &KafkaConnection, group_id: &str) -> ClientConfig {
+    let mut cfg = conn.client_config();
+    cfg.set("group.id", group_id)
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "error");
@@ -357,12 +451,12 @@ fn consumer_config(bootstrap_servers: &str, group_id: &str) -> ClientConfig {
 
 impl KafkaSource {
     pub fn open(cfg: KafkaSourceConfig) -> Result<Self, KafkaError> {
-        let consumer: StreamConsumer = consumer_config(&cfg.bootstrap_servers, &cfg.group_id)
+        let consumer: StreamConsumer = consumer_config(&cfg.connection, &cfg.group_id)
             .create()
             .map_err(|e| KafkaError::Init(e.to_string()))?;
         Ok(Self {
             consumer: Arc::new(consumer),
-            bootstrap_servers: cfg.bootstrap_servers,
+            connection: cfg.connection,
             group_id: cfg.group_id,
             topic: cfg.topic,
             partition: cfg.partition,
@@ -546,11 +640,11 @@ impl Source for KafkaSource {
         // gate in mirror-bin: a fresh `BaseConsumer` whose own
         // poll loop drives the metadata fetch synchronously inside
         // the call.
-        let bootstrap = self.bootstrap_servers.clone();
+        let conn = self.connection.clone();
         let topic = self.topic.clone();
         let partition = self.partition;
         let low = tokio::task::spawn_blocking(move || {
-            fetch_low_watermark(&bootstrap, &topic, partition, DEFAULT_WATERMARK_TIMEOUT)
+            fetch_low_watermark(&conn, &topic, partition, DEFAULT_WATERMARK_TIMEOUT)
         })
         .await
         .map_err(|e| SourceError::Transport(format!("low_watermark join: {e}")))?
@@ -559,11 +653,11 @@ impl Source for KafkaSource {
     }
 
     async fn high_watermark(&mut self) -> Result<u64, SourceError> {
-        let bootstrap = self.bootstrap_servers.clone();
+        let conn = self.connection.clone();
         let topic = self.topic.clone();
         let partition = self.partition;
         let high = tokio::task::spawn_blocking(move || {
-            fetch_high_watermark(&bootstrap, &topic, partition, DEFAULT_WATERMARK_TIMEOUT)
+            fetch_high_watermark(&conn, &topic, partition, DEFAULT_WATERMARK_TIMEOUT)
         })
         .await
         .map_err(|e| SourceError::Transport(format!("high_watermark join: {e}")))?
@@ -592,13 +686,13 @@ impl Source for KafkaSource {
         // `fetch_committed_offset` helper so the supervisor's
         // startup path can read the value without instantiating a
         // full `KafkaSource`.
-        let bootstrap = self.bootstrap_servers.clone();
+        let conn = self.connection.clone();
         let group_id = self.group_id.clone();
         let topic = self.topic.clone();
         let partition = self.partition;
         tokio::task::spawn_blocking(move || {
             fetch_committed_offset(
-                &bootstrap,
+                &conn,
                 &group_id,
                 &topic,
                 partition,
@@ -646,7 +740,7 @@ fn borrowed_to_record(msg: &rdkafka::message::BorrowedMessage<'_>) -> Record {
 
 #[derive(Debug, Clone)]
 pub struct KafkaSinkConfig {
-    pub bootstrap_servers: String,
+    pub connection: KafkaConnection,
     pub topic: String,
     pub partition: i32,
     pub watermark_timeout: Duration,
@@ -678,12 +772,12 @@ pub enum TimestampMode {
 
 impl KafkaSinkConfig {
     pub fn new(
-        bootstrap_servers: impl Into<String>,
+        connection: impl Into<KafkaConnection>,
         topic: impl Into<String>,
         partition: i32,
     ) -> Self {
         Self {
-            bootstrap_servers: bootstrap_servers.into(),
+            connection: connection.into(),
             topic: topic.into(),
             partition,
             watermark_timeout: DEFAULT_WATERMARK_TIMEOUT,
@@ -705,10 +799,9 @@ impl KafkaSinkConfig {
 /// `acks=all`, idempotence off and one request in flight are the legacy
 /// Java worker's settings (MirrorProducer.java): the deployment that this
 /// replaces chose them, and the gate makes ordering explicit.
-fn producer_config(bootstrap_servers: &str) -> ClientConfig {
-    let mut cfg = ClientConfig::new();
-    cfg.set("bootstrap.servers", bootstrap_servers)
-        .set("acks", "all")
+fn producer_config(conn: &KafkaConnection) -> ClientConfig {
+    let mut cfg = conn.client_config();
+    cfg.set("acks", "all")
         .set("enable.idempotence", "false")
         .set("max.in.flight.requests.per.connection", "1")
         .set("message.send.max.retries", "0");
@@ -733,10 +826,10 @@ pub struct KafkaSink {
 
 impl KafkaSink {
     pub fn open(cfg: KafkaSinkConfig) -> Result<Self, KafkaError> {
-        let producer: FutureProducer = producer_config(&cfg.bootstrap_servers)
+        let producer: FutureProducer = producer_config(&cfg.connection)
             .create()
             .map_err(|e| KafkaError::Init(e.to_string()))?;
-        let watermark_client = WatermarkClient::new(&cfg.bootstrap_servers)?;
+        let watermark_client = WatermarkClient::new(&cfg.connection)?;
         Ok(Self {
             producer,
             watermark_client: Arc::new(watermark_client),
@@ -902,7 +995,7 @@ mod tests {
 
     #[test]
     fn source_fails_on_a_lost_position_instead_of_jumping() {
-        let native = super::consumer_config("localhost:9092", "g")
+        let native = super::consumer_config(&"localhost:9092".into(), "g")
             .create_native_config()
             .expect("native config");
         assert_eq!(native.get("auto.offset.reset").unwrap(), "error");
@@ -911,7 +1004,7 @@ mod tests {
 
     #[test]
     fn producer_never_retries_beneath_the_gate() {
-        let native = super::producer_config("localhost:9092")
+        let native = super::producer_config(&"localhost:9092".into())
             .create_native_config()
             .expect("native config");
         let get = |k: &str| native.get(k).expect(k);
@@ -936,7 +1029,7 @@ mod tests {
             n
         };
         // Port 1 on loopback refuses connections.
-        let client = super::WatermarkClient::new("127.0.0.1:1").expect("client");
+        let client = super::WatermarkClient::new(&"127.0.0.1:1".into()).expect("client");
         let err = client
             .high_watermark("t", 0, std::time::Duration::from_millis(500))
             .expect_err("no broker listens on 127.0.0.1:1");
@@ -947,6 +1040,84 @@ mod tests {
         );
         client.drain_events();
         assert_eq!(queued(&client), 0, "the drain left events in the queue");
+    }
+
+    /// A cluster where every client authenticates with SCRAM over TLS
+    /// needs librdkafka built with OpenSSL: without it, librdkafka
+    /// refuses `security.protocol=SASL_SSL` and `sasl.mechanism=SCRAM-*`.
+    #[test]
+    fn librdkafka_has_tls_and_scram() {
+        let features = ClientConfig::new()
+            .create_native_config()
+            .expect("native config")
+            .get("builtin.features")
+            .expect("builtin.features");
+        let features: Vec<&str> = features.split(',').collect();
+        for feature in ["ssl", "sasl_scram", "sasl_plain"] {
+            assert!(
+                features.contains(&feature),
+                "librdkafka lacks {feature}: builtin.features = {features:?}"
+            );
+        }
+        let pem = "-----BEGIN CERTIFICATE-----\nnot a certificate\n-----END CERTIFICATE-----\n";
+        let conn = super::KafkaConnection::new("localhost:9095").with_properties(
+            [
+                ("security.protocol", "SASL_SSL"),
+                ("sasl.mechanism", "SCRAM-SHA-512"),
+                ("sasl.username", "u"),
+                ("sasl.password", "p"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        super::consumer_config(&conn, "g")
+            .create_native_config()
+            .expect("librdkafka accepts SASL_SSL with SCRAM-SHA-512");
+        // A CA that is not PEM is refused when the client is created.
+        let bad_ca = conn.with_properties([("ssl.ca.pem".to_string(), pem.to_string())]);
+        let err = super::producer_config(&bad_ca)
+            .create::<rdkafka::producer::BaseProducer>()
+            .err()
+            .expect("a CA that is not a certificate is refused");
+        assert!(err.to_string().contains("ssl.ca.pem"), "{err}");
+    }
+
+    /// The connection's properties reach every client, the client's own
+    /// fixed properties win over them, and `Debug` hides the secrets.
+    #[test]
+    fn connection_properties_reach_the_clients_and_secrets_stay_hidden() {
+        let conn = super::KafkaConnection::new("b:9095").with_properties(
+            [
+                ("security.protocol", "SASL_PLAINTEXT"),
+                ("sasl.mechanism", "SCRAM-SHA-512"),
+                ("sasl.username", "ns.access"),
+                ("sasl.password", "hunter2"),
+                ("client.rack", "zone-a"),
+                ("acks", "1"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        let consumer = super::consumer_config(&conn, "g")
+            .create_native_config()
+            .expect("native config");
+        assert_eq!(consumer.get("bootstrap.servers").unwrap(), "b:9095");
+        assert_eq!(consumer.get("security.protocol").unwrap(), "sasl_plaintext");
+        assert_eq!(consumer.get("sasl.username").unwrap(), "ns.access");
+        assert_eq!(consumer.get("client.rack").unwrap(), "zone-a");
+        assert_eq!(consumer.get("auto.offset.reset").unwrap(), "error");
+        let producer = super::producer_config(&conn)
+            .create_native_config()
+            .expect("native config");
+        assert_eq!(producer.get("sasl.mechanisms").unwrap(), "SCRAM-SHA-512");
+        assert_eq!(
+            producer.get("acks").unwrap(),
+            "-1",
+            "the producer's own acks"
+        );
+
+        let debug = format!("{conn:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("sasl.password"), "{debug}");
+        assert!(debug.contains("ns.access"), "{debug}");
     }
 
     /// Producers on the topics we mirror compress batches with gzip or
