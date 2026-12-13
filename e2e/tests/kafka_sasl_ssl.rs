@@ -8,18 +8,36 @@
 //! `SASL_PLAINTEXT`. The broker must refuse the mirror without a
 //! credential, with a wrong one, without the CA, and without the ACLs it
 //! needs, and nothing may reach the destination then.
+//!
+//! The mirror's consumer group, committed and read back over TLS under
+//! the reader's prefixed group grant, and refused outside it. And
+//! `restore`'s target with its own security: a backup restored with a
+//! credential that may only write the target topic, and followed with
+//! one that may also read it, which a resume needs.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
+use std::path::Path;
+use std::sync::Arc;
+
 use mirror_config::envsubst::Env;
-use mirror_config::Destination;
+use mirror_config::{Destination, KafkaSasl, KafkaSecurity, SecurityProtocol};
+use mirror_core::Source;
 use mirror_e2e::kafka_helpers::{
     create_topic, drain_partition, produce_records, wait_for_high_watermark,
 };
-use mirror_e2e::mirror_runner::spawn_kafka_to_kafka_with;
+use mirror_e2e::mirror_runner::{
+    spawn_kafka_to_filesystem, spawn_kafka_to_kafka_with, FsMirrorSpec,
+};
 use mirror_e2e::secured_kafka::SecuredKafkaStack;
-use mirror_kafka::{KafkaConnection, KafkaSinkConfig, KafkaSourceConfig};
+use mirror_envelope::{ColumnType, Format, ParquetCompression};
+use mirror_fs::blob::BlobStore;
+use mirror_fs::{read_all_records, FlushTriggers, FsStore};
+use mirror_kafka::{
+    KafkaConnection, KafkaSink, KafkaSinkConfig, KafkaSource, KafkaSourceConfig, RestoreProducer,
+};
+use mirror_restore::{BackupSource, ChainSource, ChainSourceConfig, OffsetMode, Reader};
 
 const SOURCE_TOPIC: &str = "site-a.ops";
 const DEST_TOPIC: &str = "site-a.ops-copy";
@@ -334,4 +352,353 @@ async fn is_refused_without_credentials_trust_or_grants() {
         "no denial of Write to {DEST_TOPIC}: {:?}",
         &denials[before..]
     );
+}
+
+/// The mirror's group, committed and read back over TLS under the
+/// reader's grant on the prefix `site-a.`, as `mirror-v3 run` does at
+/// start and at every commit; a group outside the prefix is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commits_offsets_in_a_granted_group_only() {
+    init_tracing();
+    let stack = secured_broker().await;
+    let admin = stack.plaintext_bootstrap();
+    produce_records(&admin, SOURCE_TOPIC, 0, &records(0, 5))
+        .await
+        .expect("produce");
+    let env = MockEnv::from_secrets(
+        &stack.sasl_ssl_bootstrap(),
+        "SASL_SSL",
+        Some(stack.ca_pem()),
+        READER,
+        WRITER,
+    );
+    let (source_cfg, _) = clients(&config(true), &env);
+    let conn = source_cfg.connection.clone();
+    let committed = |group: &'static str| {
+        let conn = conn.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                mirror_kafka::fetch_committed_offset(
+                    &conn,
+                    group,
+                    SOURCE_TOPIC,
+                    0,
+                    Duration::from_secs(15),
+                )
+            })
+            .await
+            .unwrap()
+        }
+    };
+    // The broker creates its offsets topic at the first coordinator
+    // lookup, and answers NotCoordinator until it has.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let fresh = loop {
+        match committed(GROUP).await {
+            Err(e) if std::time::Instant::now() < deadline => {
+                tracing::info!(%e, "waiting for the group coordinator");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            other => break other.expect("a granted group"),
+        }
+    };
+    assert_eq!(fresh, None);
+
+    let mut source = KafkaSource::open(source_cfg.clone()).expect("open");
+    source.seek(0).await.expect("seek");
+    source.commit_through(3).await.expect("stage");
+    let handle = source.commit_handle();
+    tokio::task::spawn_blocking(move || handle.commit_pending_sync())
+        .await
+        .unwrap()
+        .expect("commit over SASL_SSL");
+    assert_eq!(committed(GROUP).await.expect("read back"), Some(3));
+    let mut reopened = KafkaSource::open(source_cfg).expect("reopen");
+    assert_eq!(
+        reopened
+            .fetch_committed_offset()
+            .await
+            .expect("as the source"),
+        Some(3)
+    );
+    drop((source, reopened));
+    let denials = stack.authorizer_denials().await.expect("authorizer log");
+    assert!(
+        denials.is_empty(),
+        "committing asked for something not granted:\n{}",
+        denials.join("\n")
+    );
+
+    let err = committed("site-b.mirror-ops")
+        .await
+        .expect_err("a group outside the grant");
+    tracing::info!(%err, "group outside the grant");
+    let denials = stack.authorizer_denials().await.expect("authorizer log");
+    assert!(
+        denials
+            .iter()
+            .any(|d| d.contains(READER.0) && d.contains("site-b.mirror-ops")),
+        "no denial of the group: {denials:?}"
+    );
+}
+
+/// The topic a backup is restored into, with a `Writer` credential.
+const RESTORED_TOPIC: &str = "site-a.ops-restored";
+/// The topic a backup is followed into, with a `ReadWrite` credential.
+const FOLLOWED_TOPIC: &str = "site-a.ops-followed";
+/// Writes the restored topic, and reads its configs.
+const RESTORE_WRITER: (&str, &str) = ("site-a.ops-restored-writer", "restore-secret");
+/// Reads and writes the followed topic; groups prefixed `site-a.`.
+const FOLLOWER: (&str, &str) = ("site-a.ops-followed-rw", "follow-secret");
+
+/// The target's connection as `restore`'s security flags build it:
+/// `--security-protocol SASL_SSL --sasl-username-env RESTORE_USERNAME
+/// --sasl-password-env RESTORE_PASSWORD --ca-pem-env RESTORE_CA_PEM`.
+fn restore_target(stack: &SecuredKafkaStack, credential: (&str, &str)) -> KafkaConnection {
+    let security = KafkaSecurity {
+        protocol: SecurityProtocol::SaslSsl,
+        sasl: Some(KafkaSasl {
+            mechanism: Default::default(),
+            username_env: "RESTORE_USERNAME".into(),
+            password_env: "RESTORE_PASSWORD".into(),
+        }),
+        ca_pem_env: Some("RESTORE_CA_PEM".into()),
+    };
+    security.validate("the restore target").expect("valid");
+    let env = MockEnv(HashMap::from([
+        ("RESTORE_USERNAME".to_string(), credential.0.to_string()),
+        ("RESTORE_PASSWORD".to_string(), credential.1.to_string()),
+        ("RESTORE_CA_PEM".to_string(), stack.ca_pem().to_string()),
+    ]));
+    KafkaConnection::new(stack.sasl_ssl_bootstrap())
+        .with_properties(security.client_properties(&env).expect("env"))
+}
+
+/// Wait until the backup in `dir` holds `records` records.
+async fn backed_up(dir: &Path, records: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let held = if dir.is_dir() {
+            read_all_records(dir, Format::Parquet).unwrap().len()
+        } else {
+            0
+        };
+        if held == records {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the backup holds {held} of {records} records"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn chain_source(dir: &Path) -> ChainSource<FsStore> {
+    ChainSource::open(ChainSourceConfig {
+        location: dir.display().to_string(),
+        store: Arc::new(FsStore::new(dir.to_path_buf())),
+        format: Format::Parquet,
+        keyring: None,
+        source: BackupSource {
+            topic: SOURCE_TOPIC.to_string(),
+            partition: 0,
+        },
+        mode: OffsetMode::Preserve,
+        chain_start: None,
+        poll_interval: Duration::from_millis(100),
+    })
+    .await
+    .unwrap()
+}
+
+/// `run_mirror` from the backup into `FOLLOWED_TOPIC`, as `restore
+/// --follow` does, until the returned sender fires.
+fn start_follow(
+    source: ChainSource<FsStore>,
+    target: KafkaConnection,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), mirror_core::MirrorError>>,
+) {
+    let sink = KafkaSink::open(KafkaSinkConfig::new(target, FOLLOWED_TOPIC, 0)).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let run = tokio::spawn(mirror_core::run_mirror(source, sink, async move {
+        let _ = stopped.await;
+    }));
+    (stop, run)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restores_with_a_writer_and_follows_with_read_write() {
+    init_tracing();
+    let stack = secured_broker().await;
+    let admin = stack.plaintext_bootstrap();
+    for topic in [RESTORED_TOPIC, FOLLOWED_TOPIC] {
+        create_topic(&admin, topic, 1).await.expect("topic");
+    }
+    for (user, password) in [RESTORE_WRITER, FOLLOWER] {
+        stack.add_user(user, password).await.expect("user");
+    }
+    stack
+        .allow(
+            RESTORE_WRITER.0,
+            &["Write", "Describe", "DescribeConfigs"],
+            &["--topic", RESTORED_TOPIC],
+        )
+        .await
+        .expect("acl");
+    stack
+        .allow(
+            FOLLOWER.0,
+            &["Read", "Write", "Describe", "DescribeConfigs"],
+            &["--topic", FOLLOWED_TOPIC],
+        )
+        .await
+        .expect("acl");
+    stack
+        .allow(
+            FOLLOWER.0,
+            &["Read"],
+            &["--resource-pattern-type", "prefixed", "--group", "site-a."],
+        )
+        .await
+        .expect("acl");
+
+    // A backup of the source, by a mirror on the administrator's
+    // listener.
+    produce_records(&admin, SOURCE_TOPIC, 0, &records(0, 20))
+        .await
+        .expect("produce");
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("ops").join("0");
+    let backup = spawn_kafka_to_filesystem(FsMirrorSpec {
+        source_bootstrap: admin.clone(),
+        source_topic: SOURCE_TOPIC.to_string(),
+        partition: 0,
+        group_id: "mirror-e2e-backup".to_string(),
+        root: root.path().to_path_buf(),
+        destination_name: "ops".into(),
+        format: Format::Parquet,
+        compression: ParquetCompression::Zstd1,
+        keys: ColumnType::Utf8,
+        values: ColumnType::Utf8,
+        compaction: None,
+        cache: None,
+        flush: FlushTriggers {
+            max_time: Duration::from_millis(500),
+            max_bytes: u64::MAX,
+            max_offsets: 10,
+            daily_at_utc_seconds: None,
+        },
+    })
+    .expect("backup mirror");
+    backed_up(&dir, 20).await;
+
+    // Restore, as `restore` does without --follow.
+    let store = FsStore::new(dir.clone());
+    let names = store.list().await.expect("list");
+    let chain = mirror_restore::plan_chain(&names, Format::Parquet, 0, None).expect("chain");
+    let backup_source = BackupSource {
+        topic: SOURCE_TOPIC.to_string(),
+        partition: 0,
+    };
+    let reader = Reader {
+        store: &store,
+        format: Format::Parquet,
+        keyring: None,
+        source: &backup_source,
+    };
+    let summary = reader.verify(&chain).await.expect("verify");
+    let mut producer = RestoreProducer::open(
+        restore_target(&stack, RESTORE_WRITER),
+        RESTORED_TOPIC,
+        0,
+        ColumnType::Utf8,
+        ColumnType::Utf8,
+    )
+    .await
+    .expect("the writer opens its topic, reading max.message.bytes");
+    let report = mirror_restore::produce(
+        &reader,
+        &chain,
+        &summary,
+        OffsetMode::Preserve,
+        &mut producer,
+    )
+    .await
+    .expect("restore over SASL_SSL");
+    assert_eq!(report.records, 20);
+    let restored = drain_partition(&admin, RESTORED_TOPIC, 0, Duration::from_secs(30)).unwrap();
+    let original = drain_partition(&admin, SOURCE_TOPIC, 0, Duration::from_secs(30)).unwrap();
+    let pairs = |rs: &[mirror_e2e::kafka_helpers::DrainedRecord]| {
+        rs.iter()
+            .map(|r| (r.offset, r.key.clone(), r.value.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pairs(&restored), pairs(&original));
+
+    // Follow, stop, and resume at the target's last record, which only
+    // a credential that may read the topic, in a granted group, can.
+    let follower = restore_target(&stack, FOLLOWER);
+    let (stop, run) = start_follow(chain_source(&dir).await, follower.clone());
+    wait_for_high_watermark(&admin, FOLLOWED_TOPIC, 0, 20, Duration::from_secs(60))
+        .await
+        .expect("followed");
+    stop.send(()).unwrap();
+    run.await.unwrap().expect("follow over SASL_SSL");
+    produce_records(&admin, SOURCE_TOPIC, 0, &records(20, 30))
+        .await
+        .expect("produce");
+    backed_up(&dir, 30).await;
+    let mut source = chain_source(&dir).await;
+    let conn = follower.clone();
+    let last = tokio::task::spawn_blocking(move || {
+        mirror_kafka::read_record_at(
+            &conn,
+            "site-a.restore-follow",
+            FOLLOWED_TOPIC,
+            0,
+            19,
+            Duration::from_secs(15),
+        )
+    })
+    .await
+    .unwrap()
+    .expect("the follower reads the target's last record");
+    source.check_resume(20, &last).await.expect("resumable");
+    let (stop, run) = start_follow(source, follower);
+    wait_for_high_watermark(&admin, FOLLOWED_TOPIC, 0, 30, Duration::from_secs(60))
+        .await
+        .expect("resumed");
+    stop.send(()).unwrap();
+    run.await.unwrap().expect("resumed follow");
+    backup.shutdown().await.expect("backup shutdown");
+    let followed = drain_partition(&admin, FOLLOWED_TOPIC, 0, Duration::from_secs(30)).unwrap();
+    let original = drain_partition(&admin, SOURCE_TOPIC, 0, Duration::from_secs(30)).unwrap();
+    assert_eq!(pairs(&followed), pairs(&original));
+
+    let denials = stack.authorizer_denials().await.expect("authorizer log");
+    assert!(
+        denials.is_empty(),
+        "restore asked for something not granted:\n{}",
+        denials.join("\n")
+    );
+
+    // The writer may not read: resuming with it is refused.
+    let conn = restore_target(&stack, RESTORE_WRITER);
+    let err = tokio::task::spawn_blocking(move || {
+        mirror_kafka::read_record_at(
+            &conn,
+            "site-a.restore-follow",
+            RESTORED_TOPIC,
+            0,
+            19,
+            Duration::from_secs(15),
+        )
+    })
+    .await
+    .unwrap()
+    .expect_err("a writer reading");
+    tracing::info!(%err, "a writer resuming");
 }
