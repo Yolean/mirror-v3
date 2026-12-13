@@ -645,7 +645,9 @@ async fn restores_with_a_writer_and_follows_with_read_write() {
     wait_for_high_watermark(&admin, FOLLOWED_TOPIC, 0, 20, Duration::from_secs(60))
         .await
         .expect("followed");
-    stop.send(()).unwrap();
+    // A follower that already failed has dropped the receiver; its
+    // error is in `run`.
+    let _ = stop.send(());
     run.await.unwrap().expect("follow over SASL_SSL");
     produce_records(&admin, SOURCE_TOPIC, 0, &records(20, 30))
         .await
@@ -671,7 +673,9 @@ async fn restores_with_a_writer_and_follows_with_read_write() {
     wait_for_high_watermark(&admin, FOLLOWED_TOPIC, 0, 30, Duration::from_secs(60))
         .await
         .expect("resumed");
-    stop.send(()).unwrap();
+    // A follower that already failed has dropped the receiver; its
+    // error is in `run`.
+    let _ = stop.send(());
     run.await.unwrap().expect("resumed follow");
     backup.shutdown().await.expect("backup shutdown");
     let followed = drain_partition(&admin, FOLLOWED_TOPIC, 0, Duration::from_secs(30)).unwrap();
@@ -685,7 +689,16 @@ async fn restores_with_a_writer_and_follows_with_read_write() {
         denials.join("\n")
     );
 
-    // The writer may not read: resuming with it is refused.
+    // The writer may not read the topic: resuming with it is refused,
+    // also in a group it is granted.
+    stack
+        .allow(
+            RESTORE_WRITER.0,
+            &["Read"],
+            &["--resource-pattern-type", "prefixed", "--group", "site-a."],
+        )
+        .await
+        .expect("acl");
     let conn = restore_target(&stack, RESTORE_WRITER);
     let err = tokio::task::spawn_blocking(move || {
         mirror_kafka::read_record_at(
@@ -701,4 +714,11 @@ async fn restores_with_a_writer_and_follows_with_read_write() {
     .unwrap()
     .expect_err("a writer reading");
     tracing::info!(%err, "a writer resuming");
+    let denials = stack.authorizer_denials().await.expect("authorizer log");
+    assert!(
+        denials.iter().any(|d| d.contains(RESTORE_WRITER.0)
+            && d.contains("operation = READ")
+            && d.contains(RESTORED_TOPIC)),
+        "no denial of Read on {RESTORED_TOPIC}: {denials:?}"
+    );
 }

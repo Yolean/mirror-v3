@@ -1346,7 +1346,7 @@ fn validate_mirror(m: &Mirror) -> Result<(), LoadError> {
         // or prefix, which the default group (named after the mirror)
         // is in no grant's: the mirror would be denied, at every start
         // and every commit.
-        if security.protocol.sasl() && m.source.group_id.is_none() {
+        if security.protocol.sasl() && m.source.group_id.as_deref().is_none_or(str::is_empty) {
             return Err(LoadError::Validation(format!(
                 "mirror {:?} source: security.protocol {} authenticates the mirror, and its \
                  credential is granted consumer groups by name or prefix; set \

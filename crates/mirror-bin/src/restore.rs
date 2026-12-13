@@ -138,6 +138,17 @@ impl TargetSecurityArgs {
             }
             return Ok(None);
         };
+        match (protocol.sasl(), sasl.is_some()) {
+            (true, false) => bail!(
+                "--security-protocol {} needs --sasl-username-env and --sasl-password-env",
+                protocol.as_str()
+            ),
+            (false, true) => bail!(
+                "--security-protocol {} does not authenticate with SASL: drop the --sasl-* flags",
+                protocol.as_str()
+            ),
+            _ => {}
+        }
         let security = KafkaSecurity {
             protocol,
             sasl,
@@ -583,5 +594,112 @@ impl Backup<'_> {
             None => println!("holes: 0"),
             Some(first) => println!("holes: {}, the first at offset {first}", summary.holes),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::collections::HashMap;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[arg(long)]
+        verify_only: bool,
+        #[command(flatten)]
+        security: TargetSecurityArgs,
+    }
+
+    struct Env(HashMap<&'static str, &'static str>);
+    impl mirror_config::envsubst::Env for Env {
+        fn lookup(&self, name: &str) -> Option<String> {
+            self.0.get(name).map(|v| v.to_string())
+        }
+    }
+
+    fn connection(args: &[&str]) -> KafkaConnection {
+        let cli = Cli::try_parse_from(std::iter::once("restore").chain(args.iter().copied()))
+            .expect("flags");
+        let env = Env(HashMap::from([
+            ("TARGET_USER", "ns.restore"),
+            ("TARGET_PASSWORD", "hunter2"),
+            ("TARGET_CA", "-----BEGIN CERTIFICATE-----"),
+        ]));
+        target_connection("kafka:9093".into(), &cli.security, &env).expect("connection")
+    }
+
+    fn expected(props: &[(&str, &str)]) -> KafkaConnection {
+        KafkaConnection::new("kafka:9093")
+            .with_properties(props.iter().map(|(k, v)| (k.to_string(), v.to_string())))
+    }
+
+    #[test]
+    fn the_flags_reach_the_target_connection() {
+        assert_eq!(
+            connection(&[
+                "--security-protocol",
+                "SASL_SSL",
+                "--sasl-mechanism",
+                "SCRAM-SHA-256",
+                "--sasl-username-env",
+                "TARGET_USER",
+                "--sasl-password-env",
+                "TARGET_PASSWORD",
+                "--ca-pem-env",
+                "TARGET_CA",
+            ]),
+            expected(&[
+                ("security.protocol", "SASL_SSL"),
+                ("sasl.mechanism", "SCRAM-SHA-256"),
+                ("sasl.username", "ns.restore"),
+                ("sasl.password", "hunter2"),
+                ("ssl.ca.pem", "-----BEGIN CERTIFICATE-----"),
+            ])
+        );
+        // The default mechanism; no CA without TLS.
+        assert_eq!(
+            connection(&[
+                "--security-protocol",
+                "SASL_PLAINTEXT",
+                "--sasl-username-env",
+                "TARGET_USER",
+                "--sasl-password-env",
+                "TARGET_PASSWORD",
+                "--ca-pem-env",
+                "TARGET_CA",
+            ]),
+            expected(&[
+                ("security.protocol", "SASL_PLAINTEXT"),
+                ("sasl.mechanism", "SCRAM-SHA-512"),
+                ("sasl.username", "ns.restore"),
+                ("sasl.password", "hunter2"),
+            ])
+        );
+        assert_eq!(connection(&[]), expected(&[]));
+    }
+
+    #[test]
+    fn the_flags_are_refused_in_their_own_names() {
+        let refused = |args: &[&str]| {
+            let cli = Cli::try_parse_from(std::iter::once("restore").chain(args.iter().copied()))
+                .expect("flags");
+            format!("{:#}", cli.security.security().expect_err("refused"))
+        };
+        assert!(refused(&["--security-protocol", "SASL_SSL"])
+            .contains("needs --sasl-username-env and --sasl-password-env"));
+        assert!(refused(&[
+            "--security-protocol",
+            "SSL",
+            "--sasl-username-env",
+            "U",
+            "--sasl-password-env",
+            "P"
+        ])
+        .contains("drop the --sasl-* flags"));
+        assert!(
+            Cli::try_parse_from(["restore", "--verify-only", "--ca-pem-env", "CA"]).is_err(),
+            "security flags without a target"
+        );
     }
 }

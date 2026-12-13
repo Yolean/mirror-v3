@@ -266,7 +266,7 @@ fn target_security_flags_are_checked_and_their_variables_required() {
     );
     refused(
         &["--security-protocol", "SASL_SSL"],
-        "security.protocol SASL_SSL needs `security.sasl`",
+        "--security-protocol SASL_SSL needs --sasl-username-env and --sasl-password-env",
     );
     refused(
         &["--ca-pem-env", "CA"],

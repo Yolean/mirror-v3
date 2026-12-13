@@ -1056,6 +1056,7 @@ fn restore_target(
     group_id: Option<String>,
 ) -> Result<restore::Target> {
     let sasl = security.protocol.is_some_and(|p| p.sasl());
+    let group_id = group_id.filter(|g| !g.is_empty());
     if sasl && follow && group_id.is_none() {
         anyhow::bail!(
             "--follow with --security-protocol {} needs --group-id, a group the credential \

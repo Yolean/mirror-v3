@@ -1146,7 +1146,12 @@ mod tests {
         assert!(!debug.contains("secret-of-"), "{debug}");
         assert!(!debug.contains("BEGIN CERTIFICATE"), "{debug}");
         assert!(debug.contains("\"ssl.ca.pem\", \"<pem>\""), "{debug}");
-        assert_eq!(debug.matches("<redacted>").count(), 6, "{debug}");
+        // Each secret property, and the password set above.
+        assert_eq!(
+            debug.matches("<redacted>").count(),
+            super::SECRET_PROPERTIES.len() + 1,
+            "{debug}"
+        );
     }
 
     /// Producers on the topics we mirror compress batches with gzip or

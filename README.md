@@ -304,7 +304,7 @@ A Kafka source or destination without `security` connects with `PLAINTEXT`. On a
       group-id: site-a.mirror-v3-ops   # within the credential's group grants
       client-rack: ${POD_ZONE:-}
       security:
-        protocol: ${KAFKA_SECURITY_PROTOCOL}   # PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL
+        protocol: ${KAFKA_SECURITY_PROTOCOL}   # SASL_SSL or SASL_PLAINTEXT, as `sasl` is set
         sasl:
           mechanism: SCRAM-SHA-512             # the default; or SCRAM-SHA-256, PLAIN
           username-env: SOURCE_USERNAME
