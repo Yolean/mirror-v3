@@ -118,6 +118,8 @@ mirror-v3 restore --config mirror-v3.yaml --mirror operations-backup --offsets p
 | `--bootstrap-servers`, `--topic` | The target: partition `partition` (the mirror's) of an existing, empty topic (with `--follow`, empty or followed before). |
 | `--follow` | Keep the target restored as the backup grows, until SIGTERM or SIGINT: see [Continuous restore](#continuous-restore). |
 | `--poll-interval-ms` | With `--follow`: how often to list the backup once every object is restored, default 5000, at least 100. |
+| `--security-protocol`, `--sasl-mechanism`, `--sasl-username-env`, `--sasl-password-env`, `--ca-pem-env` | The target's `security`, with the config's names and rules (see [Configuration](#configuration)): `security.protocol`, `security.sasl.mechanism`, `username-env`, `password-env` and `ca-pem-env`. The credential is named by the variables that hold it, so no flag carries a secret. Omitted: `PLAINTEXT`. |
+| `--group-id` | With `--follow`: the consumer group named when the target's last record is read to resume; never joined or committed. Required with a `SASL_*` protocol, as a group the credential is granted. |
 
 Every run first lists the backup and validates the chain of object names (sorted, no gap, no overlap, starting at the floor or `--chain-start`, every key id it names present in `keys-dir`), then reads every object and checks it against its name (records in increasing offset order inside `<from>-<to>`, the last at `to`) and the mirror's topic and partition. It prints the summary to stdout:
 
@@ -158,6 +160,7 @@ What disaster recovery needs besides the bucket:
 
 - An S3 identity that may list **and get** objects under the prefix, in the variables `credentials.read` names. A least-privilege `read` identity that only lists (the mirror needs no more in append mode) cannot restore. Restore opens the store read-only: the `write` identity's variables need not be set.
 - Every Parquet key the objects name (`.k-<key id>.parquet`), in `keys-dir`. A key kept only on the lost machine makes its objects unreadable: keep the keys where the bucket's backups can be restored without that machine.
+- On a cluster that authorizes requests by ACL, a target credential with Write, Describe and DescribeConfigs (restore reads `max.message.bytes`) on the target topic. `--follow` also reads the target's last record when it resumes, so it needs Read on the topic and on its `--group-id` too.
 
 ## Retention
 
@@ -312,11 +315,13 @@ A Kafka source or destination without `security` connects with `PLAINTEXT`. On a
 | Key | |
 |---|---|
 | `security.protocol` | Required in `security`. `SASL_PLAINTEXT` and `SASL_SSL` require `sasl`; `PLAINTEXT` and `SSL` refuse it. |
+| `security.sasl.mechanism` | `SCRAM-SHA-512` (default), `SCRAM-SHA-256` or `PLAIN`. |
 | `security.sasl.username-env`, `password-env` | Variables holding the credential. Unset or empty is a startup error naming the variable. |
 | `security.ca-pem-env` | Variable holding the PEM certificates to trust for the brokers' certificates. Used with `SSL` and `SASL_SSL` only; unset or empty means the system's CA certificates. So a config serves a cluster with TLS and one without, where the variable comes from an optional Secret key. |
+| `source.group-id` | Required with a `SASL_*` source: the default, `mirror-v3-<mirror name>`, is refused at validation. An authenticated credential is granted consumer groups by name or prefix, and the default is chosen for no grant, so the mirror would be denied at every start and commit. |
 | `source.client-rack` | librdkafka's `client.rack`, for a broker with a rack-aware replica selector (KIP-392) to let the consumer fetch from a replica in its zone. Empty or omitted: not sent. Sources only: a producer always writes to the leader. |
 
-Each source and destination has its own `security`, so a mirror may read with one credential and write with another, on one cluster or two. Every client of a source (the consumer and its watermark and committed-offset queries) gets the source's settings, and every client of a Kafka destination the destination's. The source's `group-id` defaults to `mirror-v3-<mirror name>`; where a credential is granted only groups with a prefix, set one within it. On a cluster that authorizes requests by ACL, a source credential needs Read and Describe on the source topic and Read on that group, and a destination credential Write and Describe on the destination topic; the watermark queries use no group. [`examples/kafka-sasl-ssl.yaml`](examples/kafka-sasl-ssl.yaml) maps a client Secret per topic (`bootstrap`, `securityProtocol`, `username`, `password`, optional `ca.crt`) through env. `restore`'s target (`--bootstrap-servers`) is `PLAINTEXT`.
+Each source and destination has its own `security`, so a mirror may read with one credential and write with another, on one cluster or two. Every client of a source (the consumer and its watermark and committed-offset queries) gets the source's settings, and every client of a Kafka destination the destination's. The source's `group-id` defaults to `mirror-v3-<mirror name>`, except with SASL, where it must be set, within the credential's group grants. On a cluster that authorizes requests by ACL, a source credential needs Read and Describe on the source topic and Read on that group, and a destination credential Write and Describe on the destination topic; the watermark queries use no group. [`examples/kafka-sasl-ssl.yaml`](examples/kafka-sasl-ssl.yaml) maps a client Secret per topic (`bootstrap`, `securityProtocol`, `mechanism`, `username`, `password`, optional `ca.crt`) through env. `restore`'s target has its own security flags (see [Restore](#restore)), since it is usually another cluster than the mirror's, or a credential of its own.
 
 More examples: [`examples/`](examples/).
 

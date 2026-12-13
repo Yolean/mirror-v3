@@ -114,6 +114,13 @@ enum Cmd {
         /// destination's per-record gate, until SIGTERM or SIGINT.
         #[arg(long, requires = "topic")]
         follow: bool,
+        #[command(flatten)]
+        security: restore::TargetSecurityArgs,
+        /// With --follow: the consumer group named when the target's last
+        /// record is read to resume; never joined or committed. With
+        /// SASL, a group the credential is granted, and required.
+        #[arg(long, requires = "follow")]
+        group_id: Option<String>,
         /// With --follow: how often to list the backup once every
         /// object is restored, at least 100.
         #[arg(
@@ -207,14 +214,23 @@ fn main() -> ExitCode {
             bootstrap_servers,
             topic,
             follow,
+            security,
+            group_id,
             poll_interval_ms,
         } => {
             let target = match (verify_only, bootstrap_servers, topic) {
                 (true, None, None) => None,
-                (false, Some(bootstrap_servers), Some(topic)) => Some(restore::Target {
-                    bootstrap_servers,
-                    topic,
-                }),
+                (false, Some(bootstrap_servers), Some(topic)) => {
+                    let target =
+                        restore_target(bootstrap_servers, topic, &security, follow, group_id);
+                    match target {
+                        Ok(t) => Some(t),
+                        Err(err) => {
+                            eprintln!("error: {err:#}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
                 _ => unreachable!(
                     "clap requires --bootstrap-servers and --topic unless --verify-only, \
                      which conflicts with both"
@@ -582,7 +598,7 @@ async fn compute_status_row(mirror: &Mirror, destination: &Destination) -> Statu
                 row.below_floor_objects = Some(state.below_floor);
             }
         }
-        Err(e) => errors.push(format!("destination: {e}")),
+        Err(e) => errors.push(format!("destination: {e:#}")),
     }
     if let Destination::S3(s3) = destination {
         if let Some(days) = s3.retention.as_ref().and_then(|r| r.lock_days) {
@@ -1026,6 +1042,35 @@ fn mirror_cache_binding(
     cache.map(|state| mirror_core::CacheBinding {
         state: std::sync::Arc::clone(state),
         mirror_name: mirror.name.clone(),
+    })
+}
+
+/// `restore`'s target from its flags. With SASL, `--follow` needs
+/// `--group-id`, as a source needs `group-id`: the default group is in no
+/// credential's grants.
+fn restore_target(
+    bootstrap_servers: String,
+    topic: String,
+    security: &restore::TargetSecurityArgs,
+    follow: bool,
+    group_id: Option<String>,
+) -> Result<restore::Target> {
+    let sasl = security.protocol.is_some_and(|p| p.sasl());
+    if sasl && follow && group_id.is_none() {
+        anyhow::bail!(
+            "--follow with --security-protocol {} needs --group-id, a group the credential \
+             is granted: the target's last record is read under it to resume",
+            security.protocol.map(|p| p.as_str()).unwrap_or_default()
+        );
+    }
+    Ok(restore::Target {
+        connection: restore::target_connection(
+            bootstrap_servers,
+            security,
+            &mirror_config::envsubst::OsEnv,
+        )?,
+        topic,
+        group_id: group_id.unwrap_or_else(|| restore::DEFAULT_READ_GROUP.to_string()),
     })
 }
 

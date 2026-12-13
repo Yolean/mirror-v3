@@ -340,6 +340,7 @@ async fn follow(brokers: &Brokers) {
     let mut source = chain_source(root.path(), &source_topic).await;
     let last = mirror_kafka::read_record_at(
         &(&brokers.target).into(),
+        "mirror-e2e-read-record",
         &target_topic,
         0,
         49,

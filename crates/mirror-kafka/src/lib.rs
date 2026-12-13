@@ -150,18 +150,22 @@ pub fn fetch_high_watermark(
 /// record that retention or compaction removed is [`KafkaError::Gone`]
 /// (`auto.offset.reset=error`, as for the source: never a silent jump to
 /// another offset). Sync call: wrap in spawn_blocking for async contexts.
+///
+/// librdkafka assigns only with a `group.id`: `group_id` is never joined
+/// or committed, but the client asks for its coordinator, so on a cluster
+/// that authorizes requests it must be a group the credential may
+/// describe.
 pub fn read_record_at(
     conn: &KafkaConnection,
+    group_id: &str,
     topic: &str,
     partition: i32,
     offset: u64,
     timeout: Duration,
 ) -> Result<Record, KafkaError> {
-    // librdkafka assigns only with a group.id, though nothing joins or
-    // commits it.
     let consumer: BaseConsumer = conn
         .client_config()
-        .set("group.id", "mirror-v3-read-record-noop")
+        .set("group.id", group_id)
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "error")
         .create()
@@ -1124,6 +1128,25 @@ mod tests {
         assert!(!debug.contains("hunter2"), "{debug}");
         assert!(debug.contains("sasl.password"), "{debug}");
         assert!(debug.contains("ns.access"), "{debug}");
+
+        // Every secret property, and the CA, by name only.
+        let secrets = conn.with_properties(
+            super::SECRET_PROPERTIES
+                .iter()
+                .map(|k| (k.to_string(), format!("secret-of-{k}")))
+                .chain([(
+                    "ssl.ca.pem".to_string(),
+                    "-----BEGIN CERTIFICATE-----".to_string(),
+                )]),
+        );
+        let debug = format!("{secrets:?}");
+        for k in super::SECRET_PROPERTIES {
+            assert!(debug.contains(k), "{k} missing: {debug}");
+        }
+        assert!(!debug.contains("secret-of-"), "{debug}");
+        assert!(!debug.contains("BEGIN CERTIFICATE"), "{debug}");
+        assert!(debug.contains("\"ssl.ca.pem\", \"<pem>\""), "{debug}");
+        assert_eq!(debug.matches("<redacted>").count(), 6, "{debug}");
     }
 
     /// Producers on the topics we mirror compress batches with gzip or

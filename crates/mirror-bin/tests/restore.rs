@@ -227,3 +227,103 @@ fn restore_to_an_unreachable_broker_fails_before_producing() {
         "{stderr}"
     );
 }
+
+/// The target's security flags, held to the config's rules before
+/// anything is read. The variables they name are unset here.
+#[test]
+fn target_security_flags_are_checked_and_their_variables_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = backup(dir.path(), &[0, 1]);
+    let target = [
+        "--mirror",
+        "operations-backup",
+        "--offsets",
+        "preserve",
+        "--bootstrap-servers",
+        "localhost:1",
+        "--topic",
+        "operations",
+    ];
+    let refused = |extra: &[&str], expected: &str| {
+        let args: Vec<&str> = target.iter().chain(extra).copied().collect();
+        let out = restore(&cfg, &args);
+        assert!(!out.status.success(), "{extra:?}");
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains(expected), "{extra:?}: {stderr}");
+    };
+    refused(
+        &[
+            "--security-protocol",
+            "SASL_SSL",
+            "--sasl-username-env",
+            "MIRROR_V3_TEST_UNSET_USERNAME",
+            "--sasl-password-env",
+            "MIRROR_V3_TEST_UNSET_PASSWORD",
+            "--ca-pem-env",
+            "MIRROR_V3_TEST_UNSET_CA",
+        ],
+        "environment variable MIRROR_V3_TEST_UNSET_USERNAME (sasl.username-env) is not set",
+    );
+    refused(
+        &["--security-protocol", "SASL_SSL"],
+        "security.protocol SASL_SSL needs `security.sasl`",
+    );
+    refused(
+        &["--ca-pem-env", "CA"],
+        "--security-protocol is required with the other security flags",
+    );
+    refused(
+        &["--security-protocol", "sasl_ssl"],
+        "is not one of PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL",
+    );
+    refused(
+        &[
+            "--follow",
+            "--security-protocol",
+            "SASL_PLAINTEXT",
+            "--sasl-username-env",
+            "U",
+            "--sasl-password-env",
+            "P",
+        ],
+        "needs --group-id",
+    );
+}
+
+/// With security flags whose variables are set, restore gets as far as
+/// the broker, as without them.
+#[test]
+fn target_security_flags_with_their_variables_reach_the_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = backup(dir.path(), &[0, 1]);
+    let out = Command::new(bin())
+        .arg("restore")
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "--mirror",
+            "operations-backup",
+            "--offsets",
+            "preserve",
+            "--bootstrap-servers",
+            "localhost:1",
+            "--topic",
+            "operations",
+            "--security-protocol",
+            "SASL_PLAINTEXT",
+            "--sasl-mechanism",
+            "SCRAM-SHA-256",
+            "--sasl-username-env",
+            "RESTORE_USER",
+            "--sasl-password-env",
+            "RESTORE_PASSWORD",
+        ])
+        .env("RESTORE_USER", "ns.restore")
+        .env("RESTORE_PASSWORD", "not-printed")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("topic operations's config"), "{stderr}");
+    assert!(!stderr.contains("not-printed"), "{stderr}");
+}

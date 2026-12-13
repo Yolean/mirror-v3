@@ -185,7 +185,7 @@
           ]
         },
         "group-id": {
-          "description": "The consumer group the mirror commits its progress to (default\n`mirror-v3-<mirror name>`): consumer-group lag for monitoring,\nand for a notify mirror the point re-delivery resumes from after\na restart. Destination positions never come from it. Two mirrors\nmay not commit one group for the same topic and partition.",
+          "description": "The consumer group the mirror commits its progress to (default\n`mirror-v3-<mirror name>`): consumer-group lag for monitoring,\nand for a notify mirror the point re-delivery resumes from after\na restart. Destination positions never come from it. Two mirrors\nmay not commit one group for the same topic and partition.\nRequired when `security.protocol` is `SASL_*`: a credential is\ngranted groups by name or prefix, which the default is in none of.",
           "type": [
             "string",
             "null"

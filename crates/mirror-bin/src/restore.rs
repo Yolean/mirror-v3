@@ -18,11 +18,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use mirror_config::{Destination, Encryption, Mirror};
+use mirror_config::{
+    Destination, Encryption, KafkaSasl, KafkaSecurity, Mirror, SaslMechanism, SecurityProtocol,
+};
 use mirror_core::Sink;
 use mirror_envelope::Keyring;
 use mirror_fs::blob::BlobStore;
-use mirror_kafka::{KafkaSink, KafkaSinkConfig, RestoreProducer, TimestampMode};
+use mirror_kafka::{KafkaConnection, KafkaSink, KafkaSinkConfig, RestoreProducer, TimestampMode};
 use mirror_restore::{
     check_keys, plan_chain, plan_floor_chain, BackupSource, BackupSummary, ChainObject,
     ChainSource, ChainSourceConfig, OffsetMode, Reader,
@@ -61,8 +63,110 @@ pub struct RestoreArgs {
 }
 
 pub struct Target {
-    pub bootstrap_servers: String,
+    pub connection: KafkaConnection,
     pub topic: String,
+    /// The group of the one read of the target's last record, when
+    /// `--follow` resumes.
+    pub group_id: String,
+}
+
+/// The consumer group named when `--follow` reads the target's last
+/// record, without `--group-id`.
+pub const DEFAULT_READ_GROUP: &str = "mirror-v3-read-record-noop";
+
+/// `security` of the target, as flags with the config's names. The
+/// secrets are named by the variables that hold them, as in the config,
+/// so no flag carries one.
+#[derive(clap::Args, Debug, Default, Clone)]
+pub struct TargetSecurityArgs {
+    /// The target's `security.protocol`: PLAINTEXT, SSL, SASL_PLAINTEXT
+    /// or SASL_SSL. Omitted: PLAINTEXT, and no other security flag.
+    #[arg(
+        long = "security-protocol",
+        value_name = "PROTOCOL",
+        conflicts_with = "verify_only"
+    )]
+    pub protocol: Option<SecurityProtocol>,
+    /// `security.sasl.mechanism`: SCRAM-SHA-512 (default), SCRAM-SHA-256
+    /// or PLAIN.
+    #[arg(
+        long = "sasl-mechanism",
+        value_name = "MECHANISM",
+        requires = "sasl_username_env"
+    )]
+    pub sasl_mechanism: Option<SaslMechanism>,
+    /// `security.sasl.username-env`: the variable holding the user name.
+    #[arg(
+        long = "sasl-username-env",
+        value_name = "VAR",
+        requires = "sasl_password_env",
+        conflicts_with = "verify_only"
+    )]
+    pub sasl_username_env: Option<String>,
+    /// `security.sasl.password-env`: the variable holding the password.
+    #[arg(
+        long = "sasl-password-env",
+        value_name = "VAR",
+        requires = "sasl_username_env"
+    )]
+    pub sasl_password_env: Option<String>,
+    /// `security.ca-pem-env`: the variable holding the CA certificates to
+    /// trust, PEM; unset or empty: the system's.
+    #[arg(
+        long = "ca-pem-env",
+        value_name = "VAR",
+        conflicts_with = "verify_only"
+    )]
+    pub ca_pem_env: Option<String>,
+}
+
+impl TargetSecurityArgs {
+    /// The flags as a config `security` block, held to the config's
+    /// rules. `None`: no security flag.
+    pub fn security(&self) -> Result<Option<KafkaSecurity>> {
+        let sasl = match (&self.sasl_username_env, &self.sasl_password_env) {
+            (Some(username_env), Some(password_env)) => Some(KafkaSasl {
+                mechanism: self.sasl_mechanism.unwrap_or_default(),
+                username_env: username_env.clone(),
+                password_env: password_env.clone(),
+            }),
+            _ => None,
+        };
+        let Some(protocol) = self.protocol else {
+            if sasl.is_some() || self.ca_pem_env.is_some() {
+                bail!("--security-protocol is required with the other security flags");
+            }
+            return Ok(None);
+        };
+        let security = KafkaSecurity {
+            protocol,
+            sasl,
+            ca_pem_env: self.ca_pem_env.clone(),
+        };
+        security
+            .validate("the restore target")
+            .map_err(|e| match e {
+                mirror_config::LoadError::Validation(m) => anyhow!(m),
+                other => anyhow!(other),
+            })?;
+        Ok(Some(security))
+    }
+}
+
+/// The target's connection: `bootstrap_servers` and the security flags,
+/// with the secrets from `env`.
+pub fn target_connection(
+    bootstrap_servers: String,
+    security: &TargetSecurityArgs,
+    env: &dyn mirror_config::envsubst::Env,
+) -> Result<KafkaConnection> {
+    let props = match security.security()? {
+        Some(s) => s
+            .client_properties(env)
+            .context("the restore target's security")?,
+        None => Vec::new(),
+    };
+    Ok(KafkaConnection::new(bootstrap_servers).with_properties(props))
 }
 
 pub async fn run_restore(args: RestoreArgs) -> Result<()> {
@@ -266,7 +370,9 @@ impl Backup<'_> {
                     .with_context(|| {
                         format!(
                             "following into {}/{} at {}",
-                            target.topic, self.source.partition, target.bootstrap_servers
+                            target.topic,
+                            self.source.partition,
+                            target.connection.bootstrap_servers()
                         )
                     })
                 }
@@ -324,7 +430,7 @@ impl Backup<'_> {
         .await
         .with_context(|| location.to_string())?;
         let mut sink_cfg = KafkaSinkConfig::new(
-            target.bootstrap_servers.clone(),
+            target.connection.clone(),
             target.topic.clone(),
             self.source.partition,
         );
@@ -338,14 +444,16 @@ impl Backup<'_> {
             .await
             .context("reading the target's high watermark")?;
         if at > 0 {
-            let (conn, topic, partition) = (
-                mirror_kafka::KafkaConnection::new(target.bootstrap_servers.clone()),
+            let (conn, group, topic, partition) = (
+                target.connection.clone(),
+                target.group_id.clone(),
                 target.topic.clone(),
                 self.source.partition,
             );
             let last = tokio::task::spawn_blocking(move || {
                 mirror_kafka::read_record_at(
                     &conn,
+                    &group,
                     &topic,
                     partition,
                     at - 1,
@@ -391,12 +499,14 @@ impl Backup<'_> {
             println!("verified: the backup can be restored with these offsets");
             return Ok(());
         };
+        let keys = super::column_type_to_envelope(self.mirror.keys.unwrap_or_default().kind);
+        let values = super::column_type_to_envelope(self.mirror.values.unwrap_or_default().kind);
         let mut producer = RestoreProducer::open(
-            target.bootstrap_servers.clone(),
+            target.connection.clone(),
             target.topic.clone(),
             self.source.partition,
-            super::column_type_to_envelope(self.mirror.keys.unwrap_or_default().kind),
-            super::column_type_to_envelope(self.mirror.values.unwrap_or_default().kind),
+            keys,
+            values,
         )
         .await
         .context("opening the target topic's producer")?;
@@ -412,7 +522,9 @@ impl Backup<'_> {
             .with_context(|| {
                 format!(
                     "restoring into {}/{} at {}",
-                    target.topic, self.source.partition, target.bootstrap_servers
+                    target.topic,
+                    self.source.partition,
+                    target.connection.bootstrap_servers()
                 )
             })?;
         println!(

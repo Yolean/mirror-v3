@@ -29,6 +29,7 @@ mirrors:
   - name: ops
     source:
       bootstrap-servers: ${KAFKA_BOOTSTRAP}
+      group-id: ns.mirror-ops
       client-rack: ${POD_ZONE:-}
       security:
         protocol: ${KAFKA_SECURITY_PROTOCOL}
@@ -261,4 +262,54 @@ fn unknown_protocols_and_mechanisms_are_parse_errors() {
         let err = load_from_str(&with_security(security)).expect_err(security);
         assert!(matches!(err, LoadError::Parse(_)), "{security}: {err}");
     }
+}
+
+#[test]
+fn an_authenticated_source_needs_an_explicit_group() {
+    let without_group = |protocol: &str| {
+        format!(
+            r#"
+mirrors:
+  - name: ops
+    source:
+      bootstrap-servers: kafka:9092
+      security:
+        protocol: {protocol}
+        sasl: {{ username-env: U, password-env: P }}
+    topic: ops
+    partition: 0
+    destinations:
+      - type: kafka
+        bootstrap-servers: redpanda:9092
+"#
+        )
+    };
+    for protocol in ["SASL_SSL", "SASL_PLAINTEXT"] {
+        let err = load_from_str(&without_group(protocol)).expect_err(protocol);
+        assert!(
+            matches!(&err, LoadError::Validation(m)
+                if m.contains("set `source.group-id`") && m.contains("\"mirror-v3-ops\"")),
+            "{protocol}: {err}"
+        );
+    }
+    // With a group, and without SASL (no principal to grant groups to),
+    // the default stays.
+    load_from_str(&without_group("SASL_SSL").replace(
+        "      security:",
+        "      group-id: ns.mirror-ops\n      security:",
+    ))
+    .expect("an explicit group");
+    load_from_str(&with_security("{ protocol: SSL, ca-pem-env: CA }")).expect("TLS only");
+}
+
+#[test]
+fn protocols_and_mechanisms_parse_from_their_config_names() {
+    for p in ["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"] {
+        assert_eq!(p.parse::<SecurityProtocol>().unwrap().as_str(), p);
+    }
+    for m in ["SCRAM-SHA-512", "SCRAM-SHA-256", "PLAIN"] {
+        assert_eq!(m.parse::<SaslMechanism>().unwrap().as_str(), m);
+    }
+    assert!("sasl_ssl".parse::<SecurityProtocol>().is_err());
+    assert!("GSSAPI".parse::<SaslMechanism>().is_err());
 }

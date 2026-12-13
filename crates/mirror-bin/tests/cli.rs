@@ -91,6 +91,54 @@ mirrors:
     );
 }
 
+/// A source or a Kafka destination whose security names a variable that
+/// is not set: the status row names the variable, not just the block.
+#[test]
+fn status_names_a_missing_security_variable() {
+    let dir = tempdir();
+    let cfg = dir.join("status.yaml");
+    std::fs::write(
+        &cfg,
+        r#"
+mirrors:
+  - name: probe
+    source:
+      bootstrap-servers: localhost:1
+      group-id: ns.probe
+      security:
+        protocol: SASL_PLAINTEXT
+        sasl: { username-env: MIRROR_V3_TEST_UNSET_SOURCE_USER, password-env: MIRROR_V3_TEST_UNSET_SOURCE_PASSWORD }
+    topic: nope
+    partition: 0
+    destinations:
+      - type: kafka
+        bootstrap-servers: localhost:1
+        security:
+          protocol: SASL_PLAINTEXT
+          sasl: { username-env: MIRROR_V3_TEST_UNSET_DEST_USER, password-env: MIRROR_V3_TEST_UNSET_DEST_PASSWORD }
+"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(bin_path())
+        .arg("status")
+        .arg("--config")
+        .arg(&cfg)
+        .args(["--format", "json"])
+        .output()
+        .expect("spawn mirror-v3 status");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("not valid JSON ({e}): {stdout}"));
+    let error = parsed[0]["error"].as_str().expect("an error");
+    for var in [
+        "MIRROR_V3_TEST_UNSET_SOURCE_USER",
+        "MIRROR_V3_TEST_UNSET_DEST_USER",
+    ] {
+        assert!(error.contains(var), "{var} not named: {error}");
+    }
+}
+
 #[test]
 fn status_json_format_is_valid_json() {
     let dir = tempdir();

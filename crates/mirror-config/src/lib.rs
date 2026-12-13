@@ -702,6 +702,8 @@ pub struct KafkaSource {
     /// and for a notify mirror the point re-delivery resumes from after
     /// a restart. Destination positions never come from it. Two mirrors
     /// may not commit one group for the same topic and partition.
+    /// Required when `security.protocol` is `SASL_*`: a credential is
+    /// granted groups by name or prefix, which the default is in none of.
     #[serde(default)]
     pub group_id: Option<String>,
 }
@@ -752,6 +754,23 @@ pub enum SecurityProtocol {
     SaslSsl,
 }
 
+impl std::str::FromStr for SecurityProtocol {
+    type Err = String;
+
+    /// The names `security.protocol` takes in YAML, for CLI flags.
+    fn from_str(s: &str) -> Result<Self, String> {
+        [
+            SecurityProtocol::Plaintext,
+            SecurityProtocol::Ssl,
+            SecurityProtocol::SaslPlaintext,
+            SecurityProtocol::SaslSsl,
+        ]
+        .into_iter()
+        .find(|p| p.as_str() == s)
+        .ok_or_else(|| format!("{s:?} is not one of PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL"))
+    }
+}
+
 impl SecurityProtocol {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -762,7 +781,8 @@ impl SecurityProtocol {
         }
     }
 
-    fn sasl(self) -> bool {
+    /// Whether the client authenticates with SASL.
+    pub fn sasl(self) -> bool {
         matches!(
             self,
             SecurityProtocol::SaslPlaintext | SecurityProtocol::SaslSsl
@@ -795,6 +815,22 @@ pub enum SaslMechanism {
     ScramSha256,
     #[serde(rename = "PLAIN")]
     Plain,
+}
+
+impl std::str::FromStr for SaslMechanism {
+    type Err = String;
+
+    /// The names `security.sasl.mechanism` takes in YAML, for CLI flags.
+    fn from_str(s: &str) -> Result<Self, String> {
+        [
+            SaslMechanism::ScramSha512,
+            SaslMechanism::ScramSha256,
+            SaslMechanism::Plain,
+        ]
+        .into_iter()
+        .find(|m| m.as_str() == s)
+        .ok_or_else(|| format!("{s:?} is not one of SCRAM-SHA-512, SCRAM-SHA-256, PLAIN"))
+    }
 }
 
 impl SaslMechanism {
@@ -862,7 +898,9 @@ impl KafkaSecurity {
         Ok(props)
     }
 
-    fn validate(&self, at: &str) -> Result<(), LoadError> {
+    /// The rules a config's `security` block is held to; `at` names the
+    /// block in the error.
+    pub fn validate(&self, at: &str) -> Result<(), LoadError> {
         match (self.protocol.sasl(), self.sasl.is_some()) {
             (true, false) => Err(LoadError::Validation(format!(
                 "{at}: security.protocol {} needs `security.sasl`",
@@ -1304,6 +1342,21 @@ const RESERVED_MIRROR_NAMES_AT_CACHE_V1: &[&str] = &["raw", "offset", "keys", "v
 fn validate_mirror(m: &Mirror) -> Result<(), LoadError> {
     if let Some(security) = &m.source.security {
         security.validate(&format!("mirror {:?} source", m.name))?;
+        // An authenticated credential is granted consumer groups by name
+        // or prefix, which the default group (named after the mirror)
+        // is in no grant's: the mirror would be denied, at every start
+        // and every commit.
+        if security.protocol.sasl() && m.source.group_id.is_none() {
+            return Err(LoadError::Validation(format!(
+                "mirror {:?} source: security.protocol {} authenticates the mirror, and its \
+                 credential is granted consumer groups by name or prefix; set \
+                 `source.group-id` to a group it is granted (the default, {:?}, is not \
+                 chosen for any grant)",
+                m.name,
+                security.protocol.as_str(),
+                m.effective_group_id()
+            )));
+        }
     }
     for d in &m.destinations {
         if let Destination::Kafka(KafkaDestination {
