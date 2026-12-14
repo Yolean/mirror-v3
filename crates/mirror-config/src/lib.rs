@@ -381,12 +381,13 @@ impl Mirror {
     }
 
     /// The consumer group this mirror commits its progress to:
-    /// `source.group-id`, or `mirror-v3-<name>`.
+    /// `source.group-id`, or `mirror-v3-<name>` when it is absent or
+    /// empty (an env variable interpolated to nothing leaves it empty).
     pub fn effective_group_id(&self) -> String {
-        self.source
-            .group_id
-            .clone()
-            .unwrap_or_else(|| format!("mirror-v3-{}", self.name))
+        match self.source.group_id.as_deref() {
+            Some(g) if !g.is_empty() => g.to_string(),
+            _ => format!("mirror-v3-{}", self.name),
+        }
     }
 }
 
@@ -700,8 +701,9 @@ pub struct KafkaSource {
     /// The consumer group the mirror commits its progress to (default
     /// `mirror-v3-<mirror name>`): consumer-group lag for monitoring,
     /// and for a notify mirror the point re-delivery resumes from after
-    /// a restart. Destination positions never come from it. Two mirrors
-    /// may not commit one group for the same topic and partition.
+    /// a restart. Destination positions never come from it. An empty value
+    /// is the default. Two mirrors may not commit one group for the same
+    /// topic and partition.
     /// Required when `security.protocol` is `SASL_*`: a credential is
     /// granted groups by name or prefix, which the default is in none of.
     #[serde(default)]

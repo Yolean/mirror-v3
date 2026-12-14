@@ -292,13 +292,17 @@ mirrors:
             "{protocol}: {err}"
         );
     }
-    // An empty group is the default to librdkafka.
+    // An empty group is the default, and the message names that default.
     let err = load_from_str(
         &without_group("SASL_SSL")
             .replace("      security:", "      group-id: \"\"\n      security:"),
     )
     .expect_err("an empty group");
-    assert!(err.to_string().contains("set `source.group-id`"), "{err}");
+    assert!(
+        matches!(&err, LoadError::Validation(m)
+            if m.contains("set `source.group-id`") && m.contains("\"mirror-v3-ops\"")),
+        "{err}"
+    );
     // With a group, and without SASL (no principal to grant groups to),
     // the default stays.
     load_from_str(&without_group("SASL_SSL").replace(

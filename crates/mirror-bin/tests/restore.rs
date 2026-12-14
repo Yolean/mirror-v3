@@ -288,6 +288,21 @@ fn target_security_flags_are_checked_and_their_variables_required() {
         ],
         "needs --group-id",
     );
+    // An empty group is a missing one.
+    refused(
+        &[
+            "--follow",
+            "--group-id",
+            "",
+            "--security-protocol",
+            "SASL_PLAINTEXT",
+            "--sasl-username-env",
+            "U",
+            "--sasl-password-env",
+            "P",
+        ],
+        "needs --group-id",
+    );
 }
 
 /// With security flags whose variables are set, restore gets as far as
