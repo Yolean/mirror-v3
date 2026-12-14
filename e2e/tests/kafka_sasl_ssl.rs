@@ -61,6 +61,8 @@ const VIEWER: (&str, &str) = ("site-a.ops-copy-viewer", "viewer-secret");
 const NO_TOPIC_READ: (&str, &str) = ("site-a.ops-no-topic-read", "no-topic-read-secret");
 /// Reads the source topic, in no group.
 const NO_GROUP_READ: (&str, &str) = ("site-a.ops-no-group-read", "no-group-read-secret");
+/// Reads the group and nothing of the source topic, not even to describe it.
+const NO_TOPIC_DESCRIBE: (&str, &str) = ("site-a.ops-no-describe", "no-describe-secret");
 
 /// `with_security: false` is a config from before security existed.
 fn config(with_security: bool) -> String {
@@ -464,6 +466,48 @@ async fn commits_offsets_in_a_granted_group_only() {
             .iter()
             .any(|d| d.contains(READER.0) && d.contains("site-b.mirror-ops")),
         "no denial of the group: {denials:?}"
+    );
+
+    // A credential that reads the group and may not describe the topic
+    // is answered with an error for the partition, not with "no commit".
+    stack
+        .add_user(NO_TOPIC_DESCRIBE.0, NO_TOPIC_DESCRIBE.1)
+        .await
+        .expect("user");
+    stack
+        .allow(
+            NO_TOPIC_DESCRIBE.0,
+            &["Read"],
+            &["--resource-pattern-type", "prefixed", "--group", "site-a."],
+        )
+        .await
+        .expect("acl");
+    let env = MockEnv::from_secrets(
+        &stack.sasl_ssl_bootstrap(),
+        "SASL_SSL",
+        Some(stack.ca_pem()),
+        NO_TOPIC_DESCRIBE,
+        WRITER,
+    );
+    let (blind, _) = clients(&config(true), &env);
+    let blind = blind.connection;
+    let err = tokio::task::spawn_blocking(move || {
+        mirror_kafka::fetch_committed_offset(
+            &blind,
+            GROUP,
+            SOURCE_TOPIC,
+            0,
+            Duration::from_secs(15),
+        )
+    })
+    .await
+    .unwrap()
+    .expect_err("a topic that may not be described");
+    tracing::info!(%err, "committed offset of a topic not described");
+    assert!(
+        matches!(&err, mirror_kafka::KafkaError::Denied(m)
+            if m.contains(&format!("topic {SOURCE_TOPIC} on"))),
+        "{err:?}"
     );
 }
 

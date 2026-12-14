@@ -497,6 +497,8 @@ async fn preserve_round_trip(brokers: &Brokers) {
             || err.to_string().contains("reading its high watermark"),
         "{err}"
     );
+    // A topic that is not there is not a refusal by the broker's ACLs.
+    assert!(!err.to_string().contains("denied"), "{err}");
     assert!(!topic_exists(&brokers.target, &missing).unwrap());
 }
 

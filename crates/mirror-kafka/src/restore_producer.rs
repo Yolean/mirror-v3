@@ -176,6 +176,21 @@ fn first_broker(conn: &KafkaConnection, topic: &str, timeout: Duration) -> Resul
     if let Some(denied) = topic_refusal(&md, &scope) {
         return Err(denied);
     }
+    // A topic that is not there is not a refusal, though the broker may
+    // refuse its config just the same (Redpanda does): the answer without
+    // entries that `describe_one` reads as a refusal is only one for a
+    // topic that exists.
+    if let Some(code) = md
+        .topics()
+        .iter()
+        .filter(|t| t.name() == topic)
+        .find_map(|t| t.error())
+    {
+        return Err(KafkaError::Read(format!(
+            "topic {topic}'s config: metadata: {}",
+            RDKafkaErrorCode::from(code)
+        )));
+    }
     md.brokers()
         .first()
         .map(|b| b.id())
@@ -412,6 +427,8 @@ impl RestoreProducer {
             .await
             .map_err(|_| format!("offset {offset}: the producer dropped the delivery report"))?
             .map_err(|(e, _)| format!("offset {offset} was not delivered: {}", self.explain(&e)))?;
+        // The credential works: a denial recorded earlier is over.
+        self.events.take();
         if delivered.partition != self.partition || delivered.offset != offset as i64 {
             return Err(format!(
                 "sent for offset {offset}, the broker stored it at {}/{} offset {}: another \

@@ -299,7 +299,27 @@ pub fn fetch_committed_offset(
             "committed_offsets returned no entry for {topic}/{partition}"
         ))
     })?;
+    // The broker answers an offset fetch of a topic the credential may not
+    // describe with an error for the partition and no offset, which is not
+    // "no commit".
+    if let Err(e) = elem.error() {
+        return Err(scope.classify(e, |e| {
+            KafkaError::Init(format!("committed_offsets of {topic}/{partition}: {e}"))
+        }));
+    }
     committed_position(elem.offset(), group_id, topic, partition)
+}
+
+/// What the events recorded since the last poll say about a source that
+/// has just received a record: a denial of anything but the login (a
+/// login that was refused and has since worked is over) ends it.
+fn after_record(events: &ClientEvents, scope: &Scope<'_>) -> Result<(), SourceError> {
+    match events.take() {
+        Some((denial, detail)) if denial != Denial::Authentication => {
+            Err(SourceError::Denied(denial.message(scope, &detail)))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A committed offset as a position: `Invalid` is librdkafka's "no
@@ -701,16 +721,11 @@ impl Source for KafkaSource {
         let scope = self.scope();
         match tokio::time::timeout(self.poll_timeout, self.consumer.recv()).await {
             Ok(Ok(borrowed)) => {
-                // A denial that reached the error callback or a commit
-                // callback while records flow (the group, when a commit
-                // is refused) is as final as one on an idle partition.
-                // A refused login is over, as records arrive.
-                match self.events.take() {
-                    Some((denial, detail)) if denial != Denial::Authentication => {
-                        Err(SourceError::Denied(denial.message(&scope, &detail)))
-                    }
-                    _ => Ok(Some(borrowed_to_record(&borrowed))),
-                }
+                // A denial that reached the error callback while records
+                // flow is as final as one on an idle partition. A refused
+                // login is over, as records arrive.
+                after_record(&self.events, &scope)?;
+                Ok(Some(borrowed_to_record(&borrowed)))
             }
             // `auto.offset.reset=error` reports a position the broker
             // no longer has as AutoOffsetReset. A missing ACL on the topic
@@ -1069,6 +1084,9 @@ impl Sink for KafkaSink {
                 }
             })?;
 
+        // The credential works: a denial recorded earlier, while the
+        // broker's ACLs or credentials were not all in place, is over.
+        self.events.take();
         if (delivery.offset as u64) != record.source_offset {
             return Err(SinkError::Transport(format!(
                 "produced offset {} != source offset {}",
@@ -1135,6 +1153,31 @@ pub enum KafkaError {
 #[cfg(test)]
 mod tests {
     use rdkafka::config::ClientConfig;
+
+    /// What the events say of a source that has just received a record:
+    /// a refused group or topic ends it, a login that was refused and has
+    /// worked since does not, and a transient error was never recorded.
+    #[test]
+    fn a_record_after_a_denial_is_a_denial_except_for_a_login() {
+        use super::after_record;
+        use crate::denial::{ClientEvents, Denial, Scope};
+        let conn = crate::KafkaConnection::new("kafka:9092");
+        let scope = Scope::new(&conn).topic("ops").group("mirror-ops");
+        let events = ClientEvents::default();
+        assert!(after_record(&events, &scope).is_ok());
+        events.note(Denial::Authentication, "refused at the start");
+        assert!(after_record(&events, &scope).is_ok());
+        assert!(events.take().is_none(), "the login's denial is taken");
+        events.note(Denial::Group, "Group authorization failed");
+        let err = after_record(&events, &scope).expect_err("a refused group");
+        assert!(
+            matches!(&err, mirror_core::SourceError::Denied(m)
+                if m.contains("consumer group mirror-ops on kafka:9092")),
+            "{err:?}"
+        );
+        assert!(!err.is_transient());
+        assert!(after_record(&events, &scope).is_ok(), "taken once");
+    }
 
     /// A refusal ends the mirror, whichever side it is on; the rest of
     /// what a call can fail with passes, and is retried.

@@ -159,7 +159,7 @@ pub(crate) struct ClientEvents {
 }
 
 impl ClientEvents {
-    fn note(&self, denial: Denial, detail: &str) {
+    pub(crate) fn note(&self, denial: Denial, detail: &str) {
         let mut first = self.denial.lock().unwrap_or_else(|p| p.into_inner());
         first.get_or_insert_with(|| (denial, detail.to_string()));
     }
@@ -200,6 +200,10 @@ impl ClientContext for EventContext {
     }
 }
 
+/// The commit callback is called for the commits librdkafka reports to
+/// the application: the automatic ones, and none of the manual commits of
+/// `commit_pending`, whose failure it only logs (`COMMITFAIL`), as
+/// rust-rdkafka sets no offset commit callback of its own.
 impl ConsumerContext for EventContext {
     fn commit_callback(&self, result: KafkaResult<()>, _offsets: &TopicPartitionList) {
         if let Err(e) = result {
@@ -321,6 +325,10 @@ pub(crate) fn call_serving_events<T>(
             }
             Err(e) => e,
         };
+        // A call that was refused has its answer, however long it took.
+        if Denial::of_error(&e).is_some() {
+            return Err(scope.classify(e, otherwise));
+        }
         // A slice this short is the last: an immediate failure in it would
         // be asked again until the deadline.
         let waited_the_slice = slice > SLICE_MARGIN && started.elapsed() + SLICE_MARGIN >= slice;
@@ -526,6 +534,65 @@ mod tests {
                 "{code:?}"
             );
         }
+    }
+
+    /// An automatic commit that fails is reported to the commit callback
+    /// only.
+    #[test]
+    fn the_commit_callback_records_a_refused_commit_only() {
+        use rdkafka::TopicPartitionList;
+        let context = EventContext::default();
+        let events = context.events();
+        let offsets = TopicPartitionList::new();
+        context.commit_callback(Ok(()), &offsets);
+        context.commit_callback(
+            Err(RdKafkaError::ConsumerCommit(
+                RDKafkaErrorCode::RebalanceInProgress,
+            )),
+            &offsets,
+        );
+        assert!(events.take().is_none(), "a commit that can be tried again");
+        context.commit_callback(
+            Err(RdKafkaError::ConsumerCommit(
+                RDKafkaErrorCode::GroupAuthorizationFailed,
+            )),
+            &offsets,
+        );
+        let (denial, detail) = events.take().expect("a denial");
+        assert_eq!(denial, Denial::Group);
+        assert!(detail.contains("Group authorization failed"), "{detail}");
+    }
+
+    /// A call that is refused is not asked again because its slice ran
+    /// long: the answer is the denial.
+    #[test]
+    fn a_denied_call_is_not_asked_again_after_a_long_slice() {
+        let conn = KafkaConnection::new("127.0.0.1:1");
+        let context = EventContext::default();
+        let events = context.events();
+        let consumer: EventConsumer = conn
+            .client_config()
+            .create_with_context(context)
+            .expect("client");
+        let scope = Scope::new(&conn).topic("ops");
+        let mut calls = 0;
+        let err = call_serving_events(
+            &consumer,
+            &events,
+            &scope,
+            Duration::from_secs(5),
+            |_| -> KafkaResult<()> {
+                calls += 1;
+                std::thread::sleep(SLICE);
+                Err(RdKafkaError::MetadataFetch(
+                    RDKafkaErrorCode::TopicAuthorizationFailed,
+                ))
+            },
+            |e| KafkaError::Read(e.to_string()),
+        )
+        .expect_err("refused");
+        assert!(matches!(err, KafkaError::Denied(_)), "{err:?}");
+        assert_eq!(calls, 1);
     }
 
     #[test]
