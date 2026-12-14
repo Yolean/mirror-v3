@@ -211,7 +211,13 @@ pub fn read_record_at(
             Some(Ok(msg)) if msg.offset() == offset as i64 => return Ok(borrowed_to_record(&msg)),
             // The next record the partition still has: this one was compacted away.
             Some(Ok(msg)) if msg.offset() > offset as i64 => return Err(gone()),
-            Some(Ok(_)) | None => {}
+            // A denial that reached the error callback alone, such as a
+            // refused login, is not an event of the poll.
+            Some(Ok(_)) | None => {
+                if let Some(denied) = events.take_error(&scope) {
+                    return Err(denied);
+                }
+            }
             Some(Err(e)) => {
                 return Err(match e.rdkafka_error_code() {
                     Some(
@@ -220,15 +226,16 @@ pub fn read_record_at(
                     // An error event can come before the denial that explains it
                     // (all brokers down, after a refused login): the events
                     // still queued say.
-                    _ => match serve_events(&consumer, &events) {
+                    _ => scope.classify(e, |e| match serve_events(&consumer, &events) {
                         Some((denial, detail)) => scope.denied(denial, &detail),
-                        None => scope.classify(e, |e| {
-                            KafkaError::Read(format!("reading offset {offset}: {e}"))
-                        }),
-                    },
+                        None => KafkaError::Read(format!("reading offset {offset}: {e}")),
+                    }),
                 });
             }
         }
+    }
+    if let Some(denied) = events.take_error(&scope) {
+        return Err(denied);
     }
     Err(KafkaError::Read(format!(
         "no record at {topic}/{partition} offset {offset} within {timeout:?}"
@@ -693,7 +700,18 @@ impl Source for KafkaSource {
     async fn poll_one(&mut self) -> Result<Option<Record>, SourceError> {
         let scope = self.scope();
         match tokio::time::timeout(self.poll_timeout, self.consumer.recv()).await {
-            Ok(Ok(borrowed)) => Ok(Some(borrowed_to_record(&borrowed))),
+            Ok(Ok(borrowed)) => {
+                // A denial that reached the error callback or a commit
+                // callback while records flow (the group, when a commit
+                // is refused) is as final as one on an idle partition.
+                // A refused login is over, as records arrive.
+                match self.events.take() {
+                    Some((denial, detail)) if denial != Denial::Authentication => {
+                        Err(SourceError::Denied(denial.message(&scope, &detail)))
+                    }
+                    _ => Ok(Some(borrowed_to_record(&borrowed))),
+                }
+            }
             // `auto.offset.reset=error` reports a position the broker
             // no longer has as AutoOffsetReset. A missing ACL on the topic
             // or the group, or a refused login, is an error event of its
@@ -704,7 +722,12 @@ impl Source for KafkaSource {
                 }
                 _ => match Denial::of_error(&e) {
                     Some(denial) => SourceError::Denied(denial.message(&scope, &e.to_string())),
-                    None => SourceError::Transport(e.to_string()),
+                    // An error event can come before the denial that
+                    // explains it (all brokers down, after a refused login).
+                    None => match self.events.take_error(&scope) {
+                        Some(denied) => source_error("poll", denied),
+                        None => SourceError::Transport(e.to_string()),
+                    },
                 },
             }),
             // Nothing arrived. A denial that reached only the error

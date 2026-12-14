@@ -30,7 +30,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mirror_core::{ColumnType, Record, RestoreTarget};
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
-use rdkafka::client::ClientContext;
+use rdkafka::client::{ClientContext, DefaultClientContext};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::Consumer;
 use rdkafka::error::{KafkaError as RdKafkaError, RDKafkaErrorCode};
@@ -38,7 +38,9 @@ use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::statistics::Statistics;
 use rdkafka::util::Timeout;
 
-use crate::denial::{ClientEvents, Denial, EventConsumer, EventContext, Scope};
+use crate::denial::{
+    call_serving_events, topic_refusal, ClientEvents, Denial, EventConsumer, EventContext, Scope,
+};
 use crate::{build_headers, KafkaConnection, KafkaError};
 
 /// Records sent and not yet acknowledged, at most. librdkafka's own
@@ -101,49 +103,49 @@ pub async fn fetch_max_message_bytes(
     topic: &str,
     timeout: Duration,
 ) -> Result<u64, KafkaError> {
-    let context = EventContext::default();
-    let events = context.events();
-    let admin: AdminClient<EventContext> = conn
+    // The metadata query comes first, on a client whose events are
+    // served: a refused login is reported to the error callback only,
+    // which nothing serves on an admin client, and the admin requests
+    // would time out without saying why. The same query finds a topic
+    // the credential may not describe.
+    let broker = {
+        let (conn, name) = (conn.clone(), topic.to_string());
+        tokio::task::spawn_blocking(move || first_broker(&conn, &name, timeout))
+            .await
+            .map_err(|e| KafkaError::Read(format!("join: {e}")))??
+    };
+    let admin: AdminClient<DefaultClientContext> = conn
         .client_config()
-        .create_with_context(context)
+        .create()
         .map_err(|e| KafkaError::Init(e.to_string()))?;
     let scope = Scope::new(conn).topic(topic);
-    // A refusal is the answer's error code, or, for a login that fails,
-    // the error callback only, while the request times out.
+    // A refusal of the config is the answer's error code.
     let failed = |what: String, e: DescribeFailure| -> KafkaError {
         match e.code.and_then(Denial::of_code) {
             Some(denial) => scope.denied(denial, &e.text),
-            None => events
-                .take_error(&scope)
-                .unwrap_or_else(|| KafkaError::Read(format!("{what}: {}", e.text))),
+            None => KafkaError::Read(format!("{what}: {}", e.text)),
         }
     };
     let opts = AdminOptions::new().request_timeout(Some(timeout));
-    let described = describe_one(&admin, ResourceSpecifier::Topic(topic), &opts)
-        .await
-        .map_err(|e| failed(format!("topic {topic}'s config"), e))?;
+    let described = describe_one(
+        &admin,
+        ResourceSpecifier::Topic(topic),
+        &opts,
+        RDKafkaErrorCode::TopicAuthorizationFailed,
+    )
+    .await
+    .map_err(|e| failed(format!("topic {topic}'s config"), e))?;
     if let Some(value) = described.get("max.message.bytes") {
         return parse_bytes(topic, "max.message.bytes", value.value.as_deref());
     }
-    let (conn, name) = (conn.clone(), topic.to_string());
-    let broker = tokio::task::spawn_blocking(move || -> Result<i32, KafkaError> {
-        let consumer: EventConsumer = conn
-            .client_config()
-            .create_with_context(EventContext::default())
-            .map_err(|e| KafkaError::Init(e.to_string()))?;
-        let md = consumer
-            .fetch_metadata(Some(&name), Timeout::After(timeout))
-            .map_err(|e| KafkaError::Read(format!("metadata of {name}: {e}")))?;
-        md.brokers()
-            .first()
-            .map(|b| b.id())
-            .ok_or_else(|| KafkaError::Read(format!("metadata of {name}: no brokers")))
-    })
+    let described = describe_one(
+        &admin,
+        ResourceSpecifier::Broker(broker),
+        &opts,
+        RDKafkaErrorCode::ClusterAuthorizationFailed,
+    )
     .await
-    .map_err(|e| KafkaError::Read(format!("join: {e}")))??;
-    let described = describe_one(&admin, ResourceSpecifier::Broker(broker), &opts)
-        .await
-        .map_err(|e| failed(format!("broker {broker}'s config"), e))?;
+    .map_err(|e| failed(format!("broker {broker}'s config"), e))?;
     parse_bytes(
         topic,
         "message.max.bytes (the broker default, as the topic has no max.message.bytes)",
@@ -153,6 +155,33 @@ pub async fn fetch_max_message_bytes(
     )
 }
 
+/// The id of a broker of the cluster, from the metadata of `topic`, which
+/// a credential that may not describe the topic is refused.
+fn first_broker(conn: &KafkaConnection, topic: &str, timeout: Duration) -> Result<i32, KafkaError> {
+    let scope = Scope::new(conn).topic(topic);
+    let context = EventContext::default();
+    let events = context.events();
+    let consumer: EventConsumer = conn
+        .client_config()
+        .create_with_context(context)
+        .map_err(|e| KafkaError::Init(e.to_string()))?;
+    let md = call_serving_events(
+        &consumer,
+        &events,
+        &scope,
+        timeout,
+        |slice| consumer.fetch_metadata(Some(topic), slice),
+        |e| KafkaError::Read(format!("topic {topic}'s config: metadata: {e}")),
+    )?;
+    if let Some(denied) = topic_refusal(&md, &scope) {
+        return Err(denied);
+    }
+    md.brokers()
+        .first()
+        .map(|b| b.id())
+        .ok_or_else(|| KafkaError::Read(format!("topic {topic}'s config: metadata: no brokers")))
+}
+
 /// Why a config could not be described: the broker's error code for the
 /// resource, when it gave one, and the words.
 struct DescribeFailure {
@@ -160,10 +189,15 @@ struct DescribeFailure {
     text: String,
 }
 
+/// The config of one resource. rust-rdkafka reports a resource the broker
+/// refused as an `Ok` without entries, whatever the error code of the
+/// resource was; a resource that exists has entries (every config has a
+/// default), so `refused` is the code of an answer without any.
 async fn describe_one(
-    admin: &AdminClient<EventContext>,
+    admin: &AdminClient<DefaultClientContext>,
     resource: ResourceSpecifier<'_>,
     opts: &AdminOptions,
+    refused: RDKafkaErrorCode,
 ) -> Result<rdkafka::admin::ConfigResource, DescribeFailure> {
     let results = admin
         .describe_configs(&[resource], opts)
@@ -182,6 +216,16 @@ async fn describe_one(
         .map_err(|code| DescribeFailure {
             code: Some(code),
             text: code.to_string(),
+        })
+        .and_then(|described| {
+            if described.entries.is_empty() {
+                Err(DescribeFailure {
+                    code: Some(refused),
+                    text: format!("{refused} (the broker described no config at all)"),
+                })
+            } else {
+                Ok(described)
+            }
         })
 }
 

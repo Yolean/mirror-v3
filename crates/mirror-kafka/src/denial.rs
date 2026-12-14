@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use rdkafka::client::ClientContext;
 use rdkafka::consumer::{BaseConsumer, Consumer, ConsumerContext};
 use rdkafka::error::{KafkaError as RdKafkaError, KafkaResult, RDKafkaErrorCode};
+use rdkafka::metadata::Metadata;
 use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::util::Timeout;
 
@@ -239,10 +240,10 @@ pub(crate) fn serve_events(
 }
 
 /// After a call of `consumer` failed, the denial that explains it, if
-/// there is one: the denial among the client's queued events, and, for a
-/// topic the credential may not describe, which to a watermark query is
-/// merely an unknown partition and which only the topic's metadata says
-/// was refused.
+/// there is one: the denial among the client's queued events, and, when
+/// `check_topic` (the call found no such topic), the refusal in the topic's
+/// metadata: to a watermark query a topic the credential may not describe
+/// is merely an unknown partition.
 fn explain_failure(
     consumer: &EventConsumer,
     events: &ClientEvents,
@@ -256,6 +257,14 @@ fn explain_failure(
     let metadata = consumer
         .fetch_metadata(Some(topic), Timeout::After(Duration::from_secs(2)))
         .ok()?;
+    topic_refusal(&metadata, scope)
+}
+
+/// The denial in `metadata` for the scope's topic: a topic the credential
+/// may not describe is answered with an error code for the topic, not
+/// with a failed request.
+pub(crate) fn topic_refusal(metadata: &Metadata, scope: &Scope<'_>) -> Option<KafkaError> {
+    let topic = scope.topic?;
     metadata
         .topics()
         .iter()
@@ -264,6 +273,19 @@ fn explain_failure(
         .map(RDKafkaErrorCode::from)
         .and_then(|code| Denial::of_code(code).map(|denial| (denial, code)))
         .map(|(denial, code)| scope.denied(denial, &code.to_string()))
+}
+
+/// What a query that cannot find a topic says when the credential may not
+/// describe it, as far as the query can tell.
+fn is_unknown_topic(error: &RdKafkaError) -> bool {
+    matches!(
+        error.rdkafka_error_code(),
+        Some(
+            RDKafkaErrorCode::UnknownPartition
+                | RDKafkaErrorCode::UnknownTopic
+                | RDKafkaErrorCode::UnknownTopicOrPartition
+        )
+    )
 }
 
 /// How long one slice of [`call_serving_events`] waits.
@@ -299,9 +321,12 @@ pub(crate) fn call_serving_events<T>(
             }
             Err(e) => e,
         };
-        let waited_the_slice = started.elapsed() + SLICE_MARGIN >= slice;
+        // A slice this short is the last: an immediate failure in it would
+        // be asked again until the deadline.
+        let waited_the_slice = slice > SLICE_MARGIN && started.elapsed() + SLICE_MARGIN >= slice;
         let more_to_wait = waited_the_slice && Instant::now() < deadline;
-        if let Some(denied) = explain_failure(consumer, events, scope, !more_to_wait) {
+        let check_topic = !more_to_wait && is_unknown_topic(&e);
+        if let Some(denied) = explain_failure(consumer, events, scope, check_topic) {
             return Err(denied);
         }
         if !more_to_wait {
@@ -310,7 +335,8 @@ pub(crate) fn call_serving_events<T>(
     }
 }
 
-/// A call that returns this much before its slice is out has waited it.
+/// A call that returns this much before its slice is out has waited it;
+/// a slice no longer than this is the last.
 const SLICE_MARGIN: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
@@ -444,6 +470,62 @@ mod tests {
             |e| KafkaError::Read(e.to_string()),
         );
         assert!(matches!(passing, KafkaError::Read(_)), "{passing:?}");
+    }
+
+    /// A call that fails at once has its answer: it is not asked again
+    /// until the deadline, whatever the slice, and a failure that is not
+    /// about an unknown topic costs no metadata request.
+    #[test]
+    fn a_failure_that_comes_at_once_is_not_asked_again() {
+        let conn = KafkaConnection::new("127.0.0.1:1");
+        let context = EventContext::default();
+        let events = context.events();
+        let consumer: EventConsumer = conn
+            .client_config()
+            .create_with_context(context)
+            .expect("client");
+        let scope = Scope::new(&conn).topic("ops");
+        for timeout in [Duration::from_millis(50), Duration::from_millis(600)] {
+            let mut calls = 0;
+            let started = Instant::now();
+            let err = call_serving_events(
+                &consumer,
+                &events,
+                &scope,
+                timeout,
+                |_| -> KafkaResult<()> {
+                    calls += 1;
+                    Err(RdKafkaError::MetadataFetch(
+                        RDKafkaErrorCode::AllBrokersDown,
+                    ))
+                },
+                |e| KafkaError::Read(e.to_string()),
+            )
+            .expect_err("fails");
+            assert!(matches!(err, KafkaError::Read(_)), "{err:?}");
+            assert_eq!(calls, 1, "{timeout:?}");
+            assert!(
+                started.elapsed() < Duration::from_millis(400),
+                "{timeout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_unknown_topic_is_looked_up_in_the_metadata() {
+        use RDKafkaErrorCode::*;
+        for code in [UnknownPartition, UnknownTopic, UnknownTopicOrPartition] {
+            assert!(
+                is_unknown_topic(&RdKafkaError::MetadataFetch(code)),
+                "{code:?}"
+            );
+        }
+        for code in [OperationTimedOut, AllBrokersDown, NotCoordinator] {
+            assert!(
+                !is_unknown_topic(&RdKafkaError::MetadataFetch(code)),
+                "{code:?}"
+            );
+        }
     }
 
     #[test]

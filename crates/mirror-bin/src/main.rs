@@ -1107,6 +1107,18 @@ fn destination_connection(
     Ok(KafkaConnection::new(k.bootstrap_servers.clone()).with_properties(props))
 }
 
+/// A failed query of a mirror's source: a broker's refusal is the
+/// source's (`source denied: ...`, as the run loop reports one), anything
+/// else stays what it was.
+fn source_denial(e: mirror_kafka::KafkaError) -> anyhow::Error {
+    match e {
+        mirror_kafka::KafkaError::Denied(message) => {
+            anyhow::Error::from(mirror_core::SourceError::Denied(message))
+        }
+        e => anyhow::Error::from(e),
+    }
+}
+
 /// Per-mirror bootstrap watermark. Run in a `spawn_blocking` task
 /// because `mirror_kafka::fetch_high_watermark` uses the synchronous
 /// `BaseConsumer` API under the hood.
@@ -1125,6 +1137,7 @@ async fn fetch_hwm_for_mirror(mirror: &Mirror) -> Result<u64> {
     })
     .await
     .with_context(|| format!("mirror {mirror_name}: hwm task join"))?
+    .map_err(source_denial)
     .with_context(|| format!("mirror {mirror_name}: fetch high watermark"))?;
     Ok(hwm)
 }
@@ -1151,6 +1164,7 @@ async fn fetch_committed_offset_for_mirror(mirror: &Mirror) -> Result<Option<u64
     })
     .await
     .with_context(|| format!("mirror {mirror_name}: committed task join"))?
+    .map_err(source_denial)
     .with_context(|| format!("mirror {mirror_name}: fetch committed offset"))?;
     Ok(committed)
 }
@@ -1175,6 +1189,7 @@ async fn fetch_low_watermark_for_mirror(mirror: &Mirror) -> Result<u64> {
     })
     .await
     .with_context(|| format!("mirror {mirror_name}: low watermark task join"))?
+    .map_err(source_denial)
     .with_context(|| format!("mirror {mirror_name}: fetch low watermark"))?;
     Ok(low)
 }

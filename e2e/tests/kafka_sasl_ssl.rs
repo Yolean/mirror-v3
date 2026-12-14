@@ -739,6 +739,11 @@ async fn restores_with_a_writer_and_follows_with_read_write() {
     .unwrap()
     .expect_err("a writer reading");
     tracing::info!(%err, "a writer resuming");
+    assert!(
+        matches!(&err, mirror_kafka::KafkaError::Denied(m)
+            if m.contains(&format!("topic {RESTORED_TOPIC} on"))),
+        "a refusal is not a read that can be tried again: {err:?}"
+    );
     let denials = stack.authorizer_denials().await.expect("authorizer log");
     assert!(
         denials.iter().any(|d| d.contains(RESTORE_WRITER.0)
@@ -884,7 +889,9 @@ async fn the_process_ends_with_what_was_denied_and_goes_on_when_the_broker_is_aw
     assert!(run.exited_with_error(), "{:?}\n{}", run.status, run.stderr);
     assert!(
         run.stderr.contains("mirror ops")
-            && run.stderr.contains(&format!("consumer group {GROUP} on"))
+            && run
+                .stderr
+                .contains(&format!("source denied: consumer group {GROUP} on"))
             && run.stderr.contains("Group authorization failed"),
         "{}",
         run.stderr
@@ -903,7 +910,7 @@ async fn the_process_ends_with_what_was_denied_and_goes_on_when_the_broker_is_aw
     assert!(run.exited_with_error(), "{:?}\n{}", run.status, run.stderr);
     assert!(
         run.stderr.contains("mirror ops")
-            && run.stderr.contains("SASL authentication on")
+            && run.stderr.contains("source denied: SASL authentication on")
             && run.stderr.contains(&format!("user {}", READER.0)),
         "{}",
         run.stderr
@@ -962,4 +969,225 @@ async fn the_process_ends_with_what_was_denied_and_goes_on_when_the_broker_is_aw
         "an unreachable broker is not a denial:\n{}",
         run.stderr
     );
+}
+
+/// Writes the topic a backup is restored into, and may not read its configs.
+const RESTORE_NO_CONFIGS: (&str, &str) = ("site-a.ops-restored-no-configs", "no-configs-secret");
+/// Writes the followed topic and reads groups, and may not read the topic.
+const FOLLOW_NO_READ: (&str, &str) = ("site-a.ops-follow-no-read", "follow-no-read-secret");
+
+/// `restore`'s target against refusals: the producer's open reads the
+/// topic's config, and a follow resumes by reading the target's last
+/// record. Both end with what was denied, in the library (as `Denied`,
+/// which `restore --follow` never retries) and in the process (which
+/// exits non-zero, where a transient failure would be retried for ever).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_ends_with_what_was_denied() {
+    init_tracing();
+    let stack = secured_broker().await;
+    let admin = stack.plaintext_bootstrap();
+    for topic in [RESTORED_TOPIC, FOLLOWED_TOPIC] {
+        create_topic(&admin, topic, 1).await.expect("topic");
+    }
+    for (user, password) in [RESTORE_WRITER, RESTORE_NO_CONFIGS, FOLLOWER, FOLLOW_NO_READ] {
+        stack.add_user(user, password).await.expect("user");
+    }
+    let groups = ["--resource-pattern-type", "prefixed", "--group", "site-a."];
+    stack
+        .allow(
+            RESTORE_WRITER.0,
+            &["Write", "Describe", "DescribeConfigs"],
+            &["--topic", RESTORED_TOPIC],
+        )
+        .await
+        .expect("acl");
+    stack
+        .allow(
+            RESTORE_NO_CONFIGS.0,
+            &["Write", "Describe"],
+            &["--topic", RESTORED_TOPIC],
+        )
+        .await
+        .expect("acl");
+    stack
+        .allow(
+            FOLLOW_NO_READ.0,
+            &["Write", "Describe", "DescribeConfigs"],
+            &["--topic", FOLLOWED_TOPIC],
+        )
+        .await
+        .expect("acl");
+    stack
+        .allow(FOLLOW_NO_READ.0, &["Read"], &groups)
+        .await
+        .expect("acl");
+
+    // The producer reads the topic's config when it opens.
+    let open = |conn: KafkaConnection| async move {
+        RestoreProducer::open(conn, RESTORED_TOPIC, 0, ColumnType::Utf8, ColumnType::Utf8)
+            .await
+            .err()
+            .expect("the open was refused")
+    };
+    let started = std::time::Instant::now();
+    let err = open(restore_target(
+        &stack,
+        (RESTORE_WRITER.0, "not-the-password"),
+    ))
+    .await;
+    tracing::info!(%err, elapsed = ?started.elapsed(), "restore with a wrong password");
+    assert!(
+        matches!(&err, mirror_kafka::KafkaError::Denied(m)
+            if m.contains("SASL authentication on") && m.contains(RESTORE_WRITER.0)),
+        "{err:?}"
+    );
+    assert!(!err.to_string().contains("not-the-password"));
+    let err = open(restore_target(&stack, RESTORE_NO_CONFIGS)).await;
+    tracing::info!(%err, "restore without DescribeConfigs");
+    assert!(
+        matches!(&err, mirror_kafka::KafkaError::Denied(m)
+            if m.contains(&format!("topic {RESTORED_TOPIC} on"))),
+        "{err:?}"
+    );
+
+    // Resuming reads the target's last record.
+    let read_last = |conn: KafkaConnection| async move {
+        tokio::task::spawn_blocking(move || {
+            mirror_kafka::read_record_at(
+                &conn,
+                "site-a.restore-follow",
+                FOLLOWED_TOPIC,
+                0,
+                2,
+                Duration::from_secs(15),
+            )
+        })
+        .await
+        .unwrap()
+        .expect_err("the read was refused")
+    };
+    let err = read_last(restore_target(&stack, (FOLLOWER.0, "not-the-password"))).await;
+    tracing::info!(%err, "resuming with a wrong password");
+    assert!(
+        matches!(&err, mirror_kafka::KafkaError::Denied(m) if m.contains("SASL authentication on")),
+        "{err:?}"
+    );
+
+    // `restore --follow`, as a process, into a target that has records.
+    produce_records(&admin, SOURCE_TOPIC, 0, &records(0, 3))
+        .await
+        .expect("produce");
+    produce_records(&admin, FOLLOWED_TOPIC, 0, &records(0, 3))
+        .await
+        .expect("produce");
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("ops").join("0");
+    let backup = spawn_kafka_to_filesystem(FsMirrorSpec {
+        source_bootstrap: admin.clone(),
+        source_topic: SOURCE_TOPIC.to_string(),
+        partition: 0,
+        group_id: "mirror-e2e-backup".to_string(),
+        root: root.path().to_path_buf(),
+        destination_name: "ops".into(),
+        format: Format::Parquet,
+        compression: ParquetCompression::Zstd1,
+        keys: ColumnType::Utf8,
+        values: ColumnType::Utf8,
+        compaction: None,
+        cache: None,
+        flush: FlushTriggers {
+            max_time: Duration::from_millis(500),
+            max_bytes: u64::MAX,
+            max_offsets: 10,
+            daily_at_utc_seconds: None,
+        },
+    })
+    .expect("backup mirror");
+    backed_up(&dir, 3).await;
+    backup.shutdown().await.expect("backup shutdown");
+    let yaml = format!(
+        r#"
+mirrors:
+  - name: ops-backup
+    source: {{ bootstrap-servers: "localhost:1" }}
+    topic: {SOURCE_TOPIC}
+    partition: 0
+    destinations:
+      - type: filesystem
+        name: ops
+        root: {}
+    format: parquet
+    flush: {{ max-time-ms: 60000, max-bytes: 1048576, max-offsets: 10 }}
+"#,
+        root.path().display()
+    );
+    let args: Vec<String> = [
+        "--mirror",
+        "ops-backup",
+        "--offsets",
+        "preserve",
+        "--bootstrap-servers",
+        &stack.sasl_ssl_bootstrap(),
+        "--topic",
+        FOLLOWED_TOPIC,
+        "--follow",
+        "--group-id",
+        "site-a.restore-follow",
+        "--security-protocol",
+        "SASL_SSL",
+        "--sasl-username-env",
+        "RESTORE_USERNAME",
+        "--sasl-password-env",
+        "RESTORE_PASSWORD",
+        "--ca-pem-env",
+        "RESTORE_CA_PEM",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect();
+    for (credential, expected, case) in [
+        (
+            (FOLLOWER.0, "not-the-password"),
+            "SASL authentication on".to_string(),
+            "a wrong password",
+        ),
+        (
+            FOLLOW_NO_READ,
+            format!("topic {FOLLOWED_TOPIC} on"),
+            "no READ on the target topic",
+        ),
+    ] {
+        let env = vec![
+            ("RESTORE_USERNAME".to_string(), credential.0.to_string()),
+            ("RESTORE_PASSWORD".to_string(), credential.1.to_string()),
+            ("RESTORE_CA_PEM".to_string(), stack.ca_pem().to_string()),
+        ];
+        let (yaml, args) = (yaml.clone(), args.clone());
+        let run = tokio::task::spawn_blocking(move || {
+            mirror_e2e::binary::run_with_config(
+                &["restore"],
+                &args,
+                &yaml,
+                &env,
+                Duration::from_secs(60),
+                |_| false,
+            )
+        })
+        .await
+        .unwrap()
+        .expect("run restore");
+        tracing::info!(elapsed = ?run.elapsed, case, "restore --follow");
+        assert!(
+            run.exited_with_error(),
+            "{case}: {:?}\n{}",
+            run.status,
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains("denied") && run.stderr.contains(&expected),
+            "{case}:\n{}",
+            run.stderr
+        );
+        assert!(!run.stderr.contains(credential.1), "the password is logged");
+    }
 }
