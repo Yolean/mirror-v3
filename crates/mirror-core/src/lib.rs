@@ -551,6 +551,12 @@ pub enum SourceError {
     /// cannot take). Trying again cannot fix it.
     #[error("source inconsistent: {0}")]
     Inconsistent(String),
+    /// The source refused the mirror's credential, or a request it made
+    /// with it (a missing ACL, a wrong password). The message names what
+    /// was denied. Trying again repeats the refusal until someone changes
+    /// the credential or the ACLs, so it is not retried.
+    #[error("source denied: {0}")]
+    Denied(String),
 }
 
 impl SourceError {
@@ -578,6 +584,12 @@ pub enum SinkError {
     /// restart, so trying again cannot fix it.
     #[error("record not accepted: {0}")]
     Rejected(String),
+    /// The destination refused the mirror's credential, or a request it
+    /// made with it (a missing ACL, a wrong password). The message names
+    /// what was denied. Trying again repeats the refusal until someone
+    /// changes the credential or the ACLs, so it is not retried.
+    #[error("destination denied: {0}")]
+    Denied(String),
 }
 
 impl SinkError {
@@ -594,6 +606,7 @@ impl SinkError {
             SinkError::Transport(m) => SinkError::Transport(format!("{context}: {m}")),
             SinkError::Rejected(m) => SinkError::Rejected(format!("{context}: {m}")),
             SinkError::Inconsistent(m) => SinkError::Inconsistent(format!("{context}: {m}")),
+            SinkError::Denied(m) => SinkError::Denied(format!("{context}: {m}")),
             e @ SinkError::UnexpectedPosition { .. } => {
                 SinkError::Inconsistent(format!("{context}: {e}"))
             }

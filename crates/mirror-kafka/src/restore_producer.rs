@@ -30,14 +30,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mirror_core::{ColumnType, Record, RestoreTarget};
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
-use rdkafka::client::{ClientContext, DefaultClientContext};
+use rdkafka::client::ClientContext;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::consumer::Consumer;
 use rdkafka::error::{KafkaError as RdKafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::statistics::Statistics;
 use rdkafka::util::Timeout;
 
+use crate::denial::{ClientEvents, Denial, EventConsumer, EventContext, Scope};
 use crate::{build_headers, KafkaConnection, KafkaError};
 
 /// Records sent and not yet acknowledged, at most. librdkafka's own
@@ -100,22 +101,35 @@ pub async fn fetch_max_message_bytes(
     topic: &str,
     timeout: Duration,
 ) -> Result<u64, KafkaError> {
-    let admin: AdminClient<DefaultClientContext> = conn
+    let context = EventContext::default();
+    let events = context.events();
+    let admin: AdminClient<EventContext> = conn
         .client_config()
-        .create()
+        .create_with_context(context)
         .map_err(|e| KafkaError::Init(e.to_string()))?;
+    let scope = Scope::new(conn).topic(topic);
+    // A refusal is the answer's error code, or, for a login that fails,
+    // the error callback only, while the request times out.
+    let failed = |what: String, e: DescribeFailure| -> KafkaError {
+        match e.code.and_then(Denial::of_code) {
+            Some(denial) => scope.denied(denial, &e.text),
+            None => events
+                .take_error(&scope)
+                .unwrap_or_else(|| KafkaError::Read(format!("{what}: {}", e.text))),
+        }
+    };
     let opts = AdminOptions::new().request_timeout(Some(timeout));
     let described = describe_one(&admin, ResourceSpecifier::Topic(topic), &opts)
         .await
-        .map_err(|e| KafkaError::Read(format!("topic {topic}'s config: {e}")))?;
+        .map_err(|e| failed(format!("topic {topic}'s config"), e))?;
     if let Some(value) = described.get("max.message.bytes") {
         return parse_bytes(topic, "max.message.bytes", value.value.as_deref());
     }
     let (conn, name) = (conn.clone(), topic.to_string());
     let broker = tokio::task::spawn_blocking(move || -> Result<i32, KafkaError> {
-        let consumer: BaseConsumer = conn
+        let consumer: EventConsumer = conn
             .client_config()
-            .create()
+            .create_with_context(EventContext::default())
             .map_err(|e| KafkaError::Init(e.to_string()))?;
         let md = consumer
             .fetch_metadata(Some(&name), Timeout::After(timeout))
@@ -129,7 +143,7 @@ pub async fn fetch_max_message_bytes(
     .map_err(|e| KafkaError::Read(format!("join: {e}")))??;
     let described = describe_one(&admin, ResourceSpecifier::Broker(broker), &opts)
         .await
-        .map_err(|e| KafkaError::Read(format!("broker {broker}'s config: {e}")))?;
+        .map_err(|e| failed(format!("broker {broker}'s config"), e))?;
     parse_bytes(
         topic,
         "message.max.bytes (the broker default, as the topic has no max.message.bytes)",
@@ -139,19 +153,36 @@ pub async fn fetch_max_message_bytes(
     )
 }
 
+/// Why a config could not be described: the broker's error code for the
+/// resource, when it gave one, and the words.
+struct DescribeFailure {
+    code: Option<RDKafkaErrorCode>,
+    text: String,
+}
+
 async fn describe_one(
-    admin: &AdminClient<DefaultClientContext>,
+    admin: &AdminClient<EventContext>,
     resource: ResourceSpecifier<'_>,
     opts: &AdminOptions,
-) -> Result<rdkafka::admin::ConfigResource, String> {
-    admin
+) -> Result<rdkafka::admin::ConfigResource, DescribeFailure> {
+    let results = admin
         .describe_configs(&[resource], opts)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| DescribeFailure {
+            code: e.rdkafka_error_code(),
+            text: e.to_string(),
+        })?;
+    results
         .into_iter()
         .next()
-        .ok_or_else(|| "the broker described nothing".to_string())?
-        .map_err(|e| e.to_string())
+        .ok_or_else(|| DescribeFailure {
+            code: None,
+            text: "the broker described nothing".to_string(),
+        })?
+        .map_err(|code| DescribeFailure {
+            code: Some(code),
+            text: code.to_string(),
+        })
 }
 
 fn parse_bytes(topic: &str, name: &str, value: Option<&str>) -> Result<u64, KafkaError> {
@@ -209,10 +240,15 @@ struct BatchStats {
     most_records: AtomicU64,
 }
 
-/// Each report covers the batches since the one before.
-struct StatsContext(Arc<BatchStats>);
+/// Each report covers the batches since the one before. Errors go to
+/// the [`EventContext`], which keeps a denial.
+struct StatsContext(Arc<BatchStats>, EventContext);
 
 impl ClientContext for StatsContext {
+    fn error(&self, error: RdKafkaError, reason: &str) {
+        self.1.error(error, reason);
+    }
+
     fn stats(&self, statistics: Statistics) {
         let s = &self.0;
         if let Some(t) = statistics.topics.get(&s.topic) {
@@ -229,6 +265,7 @@ impl ClientContext for StatsContext {
 
 pub struct RestoreProducer {
     producer: FutureProducer<StatsContext>,
+    events: Arc<ClientEvents>,
     connection: KafkaConnection,
     topic: String,
     partition: i32,
@@ -287,12 +324,15 @@ impl RestoreProducer {
             topic: topic.clone(),
             ..BatchStats::default()
         });
+        let context = EventContext::default();
+        let events = context.events();
         let producer: FutureProducer<StatsContext> =
             restore_producer_config(&connection, max_message_bytes)
-                .create_with_context(StatsContext(Arc::clone(&stats)))
+                .create_with_context(StatsContext(Arc::clone(&stats), context))
                 .map_err(|e| KafkaError::Init(e.to_string()))?;
         Ok(Self {
             producer,
+            events,
             connection,
             topic,
             partition,
@@ -306,6 +346,20 @@ impl RestoreProducer {
         })
     }
 
+    /// `e` in words, naming what was refused if it is a denial, as a
+    /// failed produce says it only through the error callback when the
+    /// login is what was refused.
+    fn explain(&self, e: &RdKafkaError) -> String {
+        let scope = Scope::new(&self.connection).topic(&self.topic);
+        match Denial::of_error(e) {
+            Some(denial) => KafkaError::Denied(denial.message(&scope, &e.to_string())).to_string(),
+            None => match self.events.take_error(&scope) {
+                Some(denied) => denied.to_string(),
+                None => e.to_string(),
+            },
+        }
+    }
+
     async fn ack_oldest(&mut self) -> Result<(), String> {
         let Some((offset, delivery)) = self.in_flight.pop_front() else {
             return Ok(());
@@ -313,7 +367,7 @@ impl RestoreProducer {
         let delivered = delivery
             .await
             .map_err(|_| format!("offset {offset}: the producer dropped the delivery report"))?
-            .map_err(|(e, _)| format!("offset {offset} was not delivered: {e}"))?;
+            .map_err(|(e, _)| format!("offset {offset} was not delivered: {}", self.explain(&e)))?;
         if delivered.partition != self.partition || delivered.offset != offset as i64 {
             return Err(format!(
                 "sent for offset {offset}, the broker stored it at {}/{} offset {}: another \
@@ -413,7 +467,9 @@ impl RestoreTarget for RestoreProducer {
                 {
                     self.ack_oldest().await?;
                 }
-                Err((e, _)) => return Err(format!("producing offset {offset}: {e}")),
+                Err((e, _)) => {
+                    return Err(format!("producing offset {offset}: {}", self.explain(&e)))
+                }
             }
         }
     }
@@ -425,7 +481,7 @@ impl RestoreTarget for RestoreProducer {
         }
         self.producer
             .flush(Timeout::After(self.watermark_timeout))
-            .map_err(|e| format!("flush: {e}"))?;
+            .map_err(|e| format!("flush: {}", self.explain(&e)))?;
         self.log_batches().await;
         Ok(())
     }

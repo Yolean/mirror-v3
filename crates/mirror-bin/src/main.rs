@@ -945,7 +945,10 @@ fn restarts_in_process(mirror: &Mirror) -> bool {
 /// object, a corrupt chain), a lost source position, or data or
 /// configuration that cannot work, repeats on every attempt; it ends the
 /// process so that it shows as a crash loop, as it does for a cache or
-/// notify mirror.
+/// notify mirror. So does a Kafka broker's refusal (`SourceError::Denied`,
+/// `SinkError::Denied`, `mirror_kafka::KafkaError::Denied`: a missing
+/// ACL, a wrong password): it lasts until someone changes the credential
+/// or the ACLs, and retrying it in the process would look like a hang.
 fn is_transient(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(e) = cause.downcast_ref::<mirror_core::MirrorError>() {
@@ -1997,6 +2000,19 @@ mirrors:
             assert!(is_transient(e), "{e:#}");
         }
         let fatal = [
+            anyhow::Error::from(MirrorError::Source(SourceError::Denied(
+                "topic ops on k:9092: Topic authorization failed".into(),
+            )))
+            .context("mirror ops"),
+            anyhow::Error::from(MirrorError::Sink(SinkError::Denied(
+                "SASL authentication on k:9092".into(),
+            ))),
+            anyhow::Error::from(SinkError::Denied("topic ops".into()).context("copy(kafka)"))
+                .context("opening tee"),
+            anyhow::Error::from(mirror_kafka::KafkaError::Denied(
+                "consumer group g on k:9092".into(),
+            ))
+            .context("reading the target's last record"),
             anyhow::Error::from(MirrorError::SinkAheadOfSource {
                 sink_offset: 150,
                 source_hwm: 100,

@@ -9,6 +9,12 @@
 //! credential, with a wrong one, without the CA, and without the ACLs it
 //! needs, and nothing may reach the destination then.
 //!
+//! A refusal is final: a process of `mirror-v3 run` against the broker
+//! ends with an error that names what was denied (the topic, the group,
+//! the login) when the credential lacks a topic's READ, a group's READ
+//! or has the wrong password, and goes on when the broker is merely out
+//! of reach.
+//!
 //! The mirror's consumer group, committed and read back over TLS under
 //! the reader's prefixed group grant, and refused outside it. And
 //! `restore`'s target with its own security: a backup restored with a
@@ -51,6 +57,10 @@ const WRITER: (&str, &str) = ("site-a.ops-copy-writer", "writer-secret");
 const NOBODY: (&str, &str) = ("site-a.nobody", "nobody-secret");
 /// May see the destination topic, not write it.
 const VIEWER: (&str, &str) = ("site-a.ops-copy-viewer", "viewer-secret");
+/// Describes the source topic and reads groups, but may not read the topic.
+const NO_TOPIC_READ: (&str, &str) = ("site-a.ops-no-topic-read", "no-topic-read-secret");
+/// Reads the source topic, in no group.
+const NO_GROUP_READ: (&str, &str) = ("site-a.ops-no-group-read", "no-group-read-secret");
 
 /// `with_security: false` is a config from before security existed.
 fn config(with_security: bool) -> String {
@@ -311,6 +321,11 @@ async fn is_refused_without_credentials_trust_or_grants() {
     let (source, dest) = clients(&config(true), &env);
     let err = refused(source, dest).await;
     tracing::info!(%err, "wrong password");
+    assert!(
+        err.contains("source denied: SASL authentication on")
+            && err.contains(&format!("user {}", READER.0)),
+        "{err}"
+    );
     destination_empty().await;
     let log = stack.log().await.expect("broker log");
     assert!(
@@ -323,8 +338,14 @@ async fn is_refused_without_credentials_trust_or_grants() {
     let env = MockEnv::from_secrets(&tls, "SASL_SSL", ca, NOBODY, WRITER);
     let (source, dest) = clients(&config(true), &env);
     let err = refused(source, dest).await;
-    // A topic the credential may not describe is unknown to it.
+    // A topic the credential may not describe is unknown to a watermark
+    // query, and the topic's metadata says that it was refused.
     tracing::info!(%err, "no grant on the source");
+    assert!(
+        err.contains("source denied: topic site-a.ops on")
+            && err.contains("Topic authorization failed"),
+        "{err}"
+    );
     destination_empty().await;
     let denials = stack.authorizer_denials().await.expect("log");
     assert!(
@@ -342,7 +363,11 @@ async fn is_refused_without_credentials_trust_or_grants() {
     let (source, dest) = clients(&config(true), &env);
     let err = refused(source, dest).await;
     tracing::info!(%err, "no write grant on the destination");
-    assert!(err.contains("authorization failed"), "{err}");
+    assert!(
+        err.contains("destination denied: topic site-a.ops-copy on")
+            && err.contains("authorization failed"),
+        "{err}"
+    );
     destination_empty().await;
     let denials = stack.authorizer_denials().await.expect("log");
     assert!(
@@ -720,5 +745,221 @@ async fn restores_with_a_writer_and_follows_with_read_write() {
             && d.contains("operation = READ")
             && d.contains(RESTORED_TOPIC)),
         "no denial of Read on {RESTORED_TOPIC}: {denials:?}"
+    );
+}
+
+/// The broker creates its offsets topic at the first coordinator lookup,
+/// and answers NotCoordinator until it has: look up the mirror's group as
+/// the reader, which may.
+async fn await_group_coordinator(stack: &SecuredKafkaStack) {
+    let env = MockEnv::from_secrets(
+        &stack.sasl_ssl_bootstrap(),
+        "SASL_SSL",
+        Some(stack.ca_pem()),
+        READER,
+        WRITER,
+    );
+    let (source, _) = clients(&config(true), &env);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let conn = source.connection.clone();
+        let asked = tokio::task::spawn_blocking(move || {
+            mirror_kafka::fetch_committed_offset(
+                &conn,
+                GROUP,
+                SOURCE_TOPIC,
+                0,
+                Duration::from_secs(15),
+            )
+        })
+        .await
+        .unwrap();
+        match asked {
+            Ok(_) => return,
+            Err(e) if std::time::Instant::now() < deadline => {
+                tracing::info!(%e, "waiting for the group coordinator");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e) => panic!("no group coordinator: {e}"),
+        }
+    }
+}
+
+/// `mirror-v3 run`, with the env a deployment gets, in a blocking task.
+async fn run_binary(
+    yaml: String,
+    env: &MockEnv,
+    wait: Duration,
+    done: impl Fn(&str) -> bool + Send + 'static,
+) -> mirror_e2e::binary::Run {
+    let env: Vec<(String, String)> = env.0.clone().into_iter().collect();
+    tokio::task::spawn_blocking(move || {
+        mirror_e2e::binary::run_mirror_v3_until(&yaml, &env, wait, done)
+    })
+    .await
+    .unwrap()
+    .expect("run mirror-v3")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_process_ends_with_what_was_denied_and_goes_on_when_the_broker_is_away() {
+    init_tracing();
+    let stack = secured_broker().await;
+    let admin = stack.plaintext_bootstrap();
+    produce_records(&admin, SOURCE_TOPIC, 0, &records(0, 5))
+        .await
+        .expect("produce");
+    for (user, password) in [NO_TOPIC_READ, NO_GROUP_READ] {
+        stack.add_user(user, password).await.expect("user");
+    }
+    stack
+        .allow(NO_TOPIC_READ.0, &["Describe"], &["--topic", SOURCE_TOPIC])
+        .await
+        .expect("acl");
+    stack
+        .allow(
+            NO_TOPIC_READ.0,
+            &["Read"],
+            &["--resource-pattern-type", "prefixed", "--group", "site-a."],
+        )
+        .await
+        .expect("acl");
+    stack
+        .allow(
+            NO_GROUP_READ.0,
+            &["Read", "Describe"],
+            &["--topic", SOURCE_TOPIC],
+        )
+        .await
+        .expect("acl");
+    await_group_coordinator(&stack).await;
+    let ca = Some(stack.ca_pem());
+    let tls = stack.sasl_ssl_bootstrap();
+    let yaml = config(true);
+    let wait = Duration::from_secs(90);
+    let never = |_: &str| false;
+    let destination_empty = || {
+        let admin = admin.clone();
+        async move {
+            let high = tokio::task::spawn_blocking(move || {
+                mirror_kafka::fetch_high_watermark(
+                    &admin.as_str().into(),
+                    DEST_TOPIC,
+                    0,
+                    Duration::from_secs(10),
+                )
+            })
+            .await
+            .unwrap()
+            .expect("destination high watermark");
+            assert_eq!(high, 0, "a refused mirror wrote to the destination");
+        }
+    };
+
+    // A source credential that may not read the topic.
+    let env = MockEnv::from_secrets(&tls, "SASL_SSL", ca, NO_TOPIC_READ, WRITER);
+    let run = run_binary(yaml.clone(), &env, wait, never).await;
+    tracing::info!(elapsed = ?run.elapsed, failure = run.failure(), "no READ on the topic");
+    assert!(run.exited_with_error(), "{:?}\n{}", run.status, run.stderr);
+    assert!(
+        run.stderr.contains("mirror ops")
+            && run.stderr.contains("source denied: topic site-a.ops on")
+            && run.stderr.contains(&format!("user {}", NO_TOPIC_READ.0))
+            && run.stderr.contains("Topic authorization failed"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains(NO_TOPIC_READ.1),
+        "the password is logged"
+    );
+    destination_empty().await;
+
+    // A source credential that may not read the group: the broker
+    // refuses the group's coordinator, and the run ends then, not when
+    // the committed-offset query's 10 s timeout is out.
+    let env = MockEnv::from_secrets(&tls, "SASL_SSL", ca, NO_GROUP_READ, WRITER);
+    let run = run_binary(yaml.clone(), &env, wait, never).await;
+    tracing::info!(elapsed = ?run.elapsed, failure = run.failure(), "no READ on the group");
+    assert!(run.exited_with_error(), "{:?}\n{}", run.status, run.stderr);
+    assert!(
+        run.stderr.contains("mirror ops")
+            && run.stderr.contains(&format!("consumer group {GROUP} on"))
+            && run.stderr.contains("Group authorization failed"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.elapsed < Duration::from_secs(8),
+        "the group denial took {:?}: it waited for a timeout",
+        run.elapsed
+    );
+    destination_empty().await;
+
+    // A wrong password.
+    let env = MockEnv::from_secrets(&tls, "SASL_SSL", ca, (READER.0, "not-the-password"), WRITER);
+    let run = run_binary(yaml.clone(), &env, wait, never).await;
+    tracing::info!(elapsed = ?run.elapsed, failure = run.failure(), "wrong password");
+    assert!(run.exited_with_error(), "{:?}\n{}", run.status, run.stderr);
+    assert!(
+        run.stderr.contains("mirror ops")
+            && run.stderr.contains("SASL authentication on")
+            && run.stderr.contains(&format!("user {}", READER.0)),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("not-the-password"),
+        "the password is logged"
+    );
+    destination_empty().await;
+
+    // A destination credential that may not write the topic.
+    let env = MockEnv::from_secrets(&tls, "SASL_SSL", ca, READER, VIEWER);
+    let run = run_binary(yaml.clone(), &env, wait, never).await;
+    tracing::info!(elapsed = ?run.elapsed, failure = run.failure(), "no WRITE on the destination topic");
+    assert!(run.exited_with_error(), "{:?}\n{}", run.status, run.stderr);
+    assert!(
+        run.stderr.contains("mirror ops")
+            && run.stderr.contains("destination denied")
+            && run.stderr.contains(&format!("topic {DEST_TOPIC} on")),
+        "{}",
+        run.stderr
+    );
+    destination_empty().await;
+
+    // A destination that is merely out of reach (nothing listens): the
+    // mirror, which has no cache and no notify, is opened again in the
+    // process, and the process does not end.
+    let env = MockEnv::from_secrets(&tls, "SASL_SSL", ca, READER, WRITER);
+    let unreachable = yaml.replacen(
+        "type: kafka\n        bootstrap-servers: ${KAFKA_BOOTSTRAP}",
+        "type: kafka\n        bootstrap-servers: localhost:1",
+        1,
+    );
+    assert_ne!(
+        unreachable, yaml,
+        "the destination's bootstrap was replaced"
+    );
+    let run = run_binary(unreachable, &env, Duration::from_secs(90), |log| {
+        log.contains("is opened again in this process")
+    })
+    .await;
+    tracing::info!(elapsed = ?run.elapsed, failure = run.failure(), "destination out of reach");
+    assert!(
+        run.status.is_none(),
+        "the process ended: {:?}\n{}",
+        run.status,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("is opened again in this process"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("denied"),
+        "an unreachable broker is not a denial:\n{}",
+        run.stderr
     );
 }
