@@ -19,7 +19,7 @@ use mirror_core::{
     ColumnType, Header, Record, Sink, SinkError, Source, SourceError, TimestampType, WriteObserver,
 };
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer, StreamConsumer};
+use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::error::RDKafkaErrorCode;
 use rdkafka::message::{Header as RdHeader, Headers, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -27,23 +27,141 @@ use rdkafka::topic_partition_list::Offset;
 use rdkafka::util::Timeout;
 use rdkafka::TopicPartitionList;
 
+mod denial;
 mod restore_producer;
+pub use denial::Denial;
 pub use restore_producer::{fetch_max_message_bytes, RestoreProducer};
+
+use denial::{call_serving_events, serve_events, ClientEvents, EventConsumer, EventContext, Scope};
 
 const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_WATERMARK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Where and how a client reaches a cluster: `bootstrap.servers` and the
+/// librdkafka properties every client of that cluster gets, such as
+/// `security.protocol`, `sasl.*`, `ssl.ca.pem` and `client.rack`. Every
+/// client below starts from [`KafkaConnection::client_config`] and then
+/// sets its own fixed properties, which win over these.
+///
+/// `Debug` shows the property names and hides the values of the secret
+/// ones.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct KafkaConnection {
+    bootstrap_servers: String,
+    properties: Vec<(String, String)>,
+}
+
+/// Properties whose values `Debug` does not show.
+const SECRET_PROPERTIES: &[&str] = &[
+    "sasl.password",
+    "sasl.oauthbearer.client.secret",
+    "ssl.key.password",
+    "ssl.key.pem",
+    "ssl.keystore.password",
+];
+
+impl KafkaConnection {
+    /// A `PLAINTEXT` connection to `bootstrap_servers`.
+    pub fn new(bootstrap_servers: impl Into<String>) -> Self {
+        Self {
+            bootstrap_servers: bootstrap_servers.into(),
+            properties: Vec::new(),
+        }
+    }
+
+    /// Add librdkafka properties; a later value for a key replaces an
+    /// earlier one, as in librdkafka.
+    pub fn with_properties(
+        mut self,
+        properties: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.properties.extend(properties);
+        self
+    }
+
+    pub fn bootstrap_servers(&self) -> &str {
+        &self.bootstrap_servers
+    }
+
+    /// The cluster and the credential's user, for a message that says
+    /// which connection it is about: `host:9092 (user name)`. Never the
+    /// password.
+    pub fn describe(&self) -> String {
+        let user = self
+            .properties
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "sasl.username")
+            .map(|(_, v)| v.as_str());
+        match user {
+            Some(user) => format!("{} (user {user})", self.bootstrap_servers),
+            None => self.bootstrap_servers.clone(),
+        }
+    }
+
+    /// `bootstrap.servers` and the properties, for a client to add its own to.
+    pub fn client_config(&self) -> ClientConfig {
+        let mut cfg = ClientConfig::new();
+        cfg.set("bootstrap.servers", &self.bootstrap_servers);
+        for (k, v) in &self.properties {
+            cfg.set(k, v);
+        }
+        cfg
+    }
+}
+
+impl std::fmt::Debug for KafkaConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let props: Vec<(&str, &str)> = self
+            .properties
+            .iter()
+            .map(|(k, v)| {
+                let v = if SECRET_PROPERTIES.contains(&k.as_str()) {
+                    "<redacted>"
+                } else if k == "ssl.ca.pem" {
+                    "<pem>"
+                } else {
+                    v.as_str()
+                };
+                (k.as_str(), v)
+            })
+            .collect();
+        f.debug_struct("KafkaConnection")
+            .field("bootstrap_servers", &self.bootstrap_servers)
+            .field("properties", &props)
+            .finish()
+    }
+}
+
+impl From<&str> for KafkaConnection {
+    fn from(bootstrap_servers: &str) -> Self {
+        Self::new(bootstrap_servers)
+    }
+}
+
+impl From<String> for KafkaConnection {
+    fn from(bootstrap_servers: String) -> Self {
+        Self::new(bootstrap_servers)
+    }
+}
+
+impl From<&String> for KafkaConnection {
+    fn from(bootstrap_servers: &String) -> Self {
+        Self::new(bootstrap_servers.as_str())
+    }
+}
+
 /// Fetch the high watermark for `(topic, partition)` against
-/// `bootstrap`. One-shot; intended for the `status` subcommand and
+/// `conn`. One-shot; intended for the `status` subcommand and
 /// other introspection callers. Sync call — wrap in spawn_blocking
 /// for async contexts.
 pub fn fetch_high_watermark(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     topic: &str,
     partition: i32,
     timeout: Duration,
 ) -> Result<u64, KafkaError> {
-    let (_low, high) = fetch_watermarks(bootstrap, topic, partition, timeout)?;
+    let (_low, high) = fetch_watermarks(conn, topic, partition, timeout)?;
     Ok(high)
 }
 
@@ -52,19 +170,28 @@ pub fn fetch_high_watermark(
 /// record that retention or compaction removed is [`KafkaError::Gone`]
 /// (`auto.offset.reset=error`, as for the source: never a silent jump to
 /// another offset). Sync call: wrap in spawn_blocking for async contexts.
+///
+/// librdkafka assigns only with a `group.id`: `group_id` is never joined
+/// or committed, but the client asks for its coordinator, so on a cluster
+/// that authorizes requests it must be a group the credential may
+/// describe.
 pub fn read_record_at(
-    bootstrap: &str,
+    conn: &KafkaConnection,
+    group_id: &str,
     topic: &str,
     partition: i32,
     offset: u64,
     timeout: Duration,
 ) -> Result<Record, KafkaError> {
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
-        .set("group.id", "mirror-v3-read-record-noop")
+    let scope = Scope::new(conn).topic(topic).group(group_id);
+    let context = EventContext::default();
+    let events = context.events();
+    let consumer: EventConsumer = conn
+        .client_config()
+        .set("group.id", group_id)
         .set("enable.auto.commit", "false")
         .set("auto.offset.reset", "error")
-        .create()
+        .create_with_context(context)
         .map_err(|e| KafkaError::Init(e.to_string()))?;
     let mut tpl = TopicPartitionList::new();
     tpl.add_partition_offset(topic, partition, Offset::Offset(offset as i64))
@@ -84,16 +211,31 @@ pub fn read_record_at(
             Some(Ok(msg)) if msg.offset() == offset as i64 => return Ok(borrowed_to_record(&msg)),
             // The next record the partition still has: this one was compacted away.
             Some(Ok(msg)) if msg.offset() > offset as i64 => return Err(gone()),
-            Some(Ok(_)) | None => {}
+            // A denial that reached the error callback alone, such as a
+            // refused login, is not an event of the poll.
+            Some(Ok(_)) | None => {
+                if let Some(denied) = events.take_error(&scope) {
+                    return Err(denied);
+                }
+            }
             Some(Err(e)) => {
                 return Err(match e.rdkafka_error_code() {
                     Some(
                         RDKafkaErrorCode::AutoOffsetReset | RDKafkaErrorCode::OffsetOutOfRange,
                     ) => gone(),
-                    _ => KafkaError::Read(format!("reading offset {offset}: {e}")),
-                })
+                    // An error event can come before the denial that explains it
+                    // (all brokers down, after a refused login): the events
+                    // still queued say.
+                    _ => scope.classify(e, |e| match serve_events(&consumer, &events) {
+                        Some((denial, detail)) => scope.denied(denial, &detail),
+                        None => KafkaError::Read(format!("reading offset {offset}: {e}")),
+                    }),
+                });
             }
         }
+    }
+    if let Some(denied) = events.take_error(&scope) {
+        return Err(denied);
     }
     Err(KafkaError::Read(format!(
         "no record at {topic}/{partition} offset {offset} within {timeout:?}"
@@ -101,16 +243,16 @@ pub fn read_record_at(
 }
 
 /// Fetch the low watermark for `(topic, partition)` against
-/// `bootstrap` — the earliest offset still retained by the broker.
+/// `conn`: the earliest offset still retained by the broker.
 /// Greater than zero on compacted or `delete-records`-trimmed
 /// partitions. Sync call — wrap in spawn_blocking for async contexts.
 pub fn fetch_low_watermark(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     topic: &str,
     partition: i32,
     timeout: Duration,
 ) -> Result<u64, KafkaError> {
-    let (low, _high) = fetch_watermarks(bootstrap, topic, partition, timeout)?;
+    let (low, _high) = fetch_watermarks(conn, topic, partition, timeout)?;
     Ok(low)
 }
 
@@ -123,29 +265,61 @@ pub fn fetch_low_watermark(
 /// pattern so the supervisor can read the per-mirror committed
 /// offset at startup without instantiating a full `KafkaSource`.
 pub fn fetch_committed_offset(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     group_id: &str,
     topic: &str,
     partition: i32,
     timeout: Duration,
 ) -> Result<Option<u64>, KafkaError> {
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
+    let scope = Scope::new(conn).topic(topic).group(group_id);
+    let context = EventContext::default();
+    let events = context.events();
+    let consumer: EventConsumer = conn
+        .client_config()
         .set("group.id", group_id)
         .set("enable.auto.commit", "false")
-        .create()
+        .create_with_context(context)
         .map_err(|e| KafkaError::Init(e.to_string()))?;
     let mut tpl = TopicPartitionList::new();
     tpl.add_partition(topic, partition);
-    let filled = consumer
-        .committed_offsets(tpl, Timeout::After(timeout))
-        .map_err(|e| KafkaError::Init(format!("committed_offsets: {e}")))?;
+    // A group the credential may not read is not an answer to the offset
+    // fetch: the broker refuses the lookup of the group's coordinator,
+    // which librdkafka reports as an event, and the fetch waits for a
+    // coordinator until its timeout.
+    let filled = call_serving_events(
+        &consumer,
+        &events,
+        &scope,
+        timeout,
+        |slice| consumer.committed_offsets(tpl.clone(), slice),
+        |e| KafkaError::Init(format!("committed_offsets: {e}")),
+    )?;
     let elem = filled.find_partition(topic, partition).ok_or_else(|| {
         KafkaError::Init(format!(
             "committed_offsets returned no entry for {topic}/{partition}"
         ))
     })?;
+    // The broker answers an offset fetch of a topic the credential may not
+    // describe with an error for the partition and no offset, which is not
+    // "no commit".
+    if let Err(e) = elem.error() {
+        return Err(scope.classify(e, |e| {
+            KafkaError::Init(format!("committed_offsets of {topic}/{partition}: {e}"))
+        }));
+    }
     committed_position(elem.offset(), group_id, topic, partition)
+}
+
+/// What the events recorded since the last poll say about a source that
+/// has just received a record: a denial of anything but the login (a
+/// login that was refused and has since worked is over) ends it.
+fn after_record(events: &ClientEvents, scope: &Scope<'_>) -> Result<(), SourceError> {
+    match events.take() {
+        Some((denial, detail)) if denial != Denial::Authentication => {
+            Err(SourceError::Denied(denial.message(scope, &detail)))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A committed offset as a position: `Invalid` is librdkafka's "no
@@ -170,20 +344,28 @@ fn committed_position(
 }
 
 fn fetch_watermarks(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     topic: &str,
     partition: i32,
     timeout: Duration,
 ) -> Result<(u64, u64), KafkaError> {
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
-        .set("group.id", "mirror-v3-status-noop")
+    // No group.id: a group the credential has no grant for would be a
+    // denied FindCoordinator on a cluster that authorizes requests.
+    let context = EventContext::default();
+    let events = context.events();
+    let consumer: EventConsumer = conn
+        .client_config()
         .set("enable.auto.commit", "false")
-        .create()
+        .create_with_context(context)
         .map_err(|e| KafkaError::Init(e.to_string()))?;
-    let (low, high) = consumer
-        .fetch_watermarks(topic, partition, Timeout::After(timeout))
-        .map_err(|e| KafkaError::Init(format!("fetch_watermarks: {e}")))?;
+    let (low, high) = call_serving_events(
+        &consumer,
+        &events,
+        &Scope::new(conn).topic(topic),
+        timeout,
+        |slice| consumer.fetch_watermarks(topic, partition, slice),
+        |e| KafkaError::Init(format!("fetch_watermarks: {e}")),
+    )?;
     Ok((
         watermark(low, topic, partition)?,
         watermark(high, topic, partition)?,
@@ -207,7 +389,9 @@ fn fetch_watermarks(
 /// client's life. It has no `group.id`: it
 /// never joins a group, and its events stay on the main queue it polls.
 pub struct WatermarkClient {
-    consumer: BaseConsumer,
+    consumer: EventConsumer,
+    events: Arc<ClientEvents>,
+    connection: KafkaConnection,
     last_drain: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
@@ -229,14 +413,18 @@ const WATERMARK_CLIENT_MAX_ERRORS_PER_DRAIN: usize = 100;
 impl WatermarkClient {
     /// Creating the client does not connect: librdkafka connects in the
     /// background, and the first query waits for it.
-    pub fn new(bootstrap: &str) -> Result<Self, KafkaError> {
-        let consumer: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", bootstrap)
+    pub fn new(conn: &KafkaConnection) -> Result<Self, KafkaError> {
+        let context = EventContext::default();
+        let events = context.events();
+        let consumer: EventConsumer = conn
+            .client_config()
             .set("enable.auto.commit", "false")
-            .create()
+            .create_with_context(context)
             .map_err(|e| KafkaError::Init(e.to_string()))?;
         Ok(Self {
             consumer,
+            events,
+            connection: conn.clone(),
             last_drain: std::sync::Mutex::new(None),
         })
     }
@@ -250,10 +438,14 @@ impl WatermarkClient {
         timeout: Duration,
     ) -> Result<u64, KafkaError> {
         self.drain_events_when_due();
-        let (_low, high) = self
-            .consumer
-            .fetch_watermarks(topic, partition, Timeout::After(timeout))
-            .map_err(|e| KafkaError::Init(format!("fetch_watermarks: {e}")))?;
+        let (_low, high) = call_serving_events(
+            &self.consumer,
+            &self.events,
+            &Scope::new(&self.connection).topic(topic),
+            timeout,
+            |slice| self.consumer.fetch_watermarks(topic, partition, slice),
+            |e| KafkaError::Init(format!("fetch_watermarks: {e}")),
+        )?;
         watermark(high, topic, partition)
     }
 
@@ -270,8 +462,10 @@ impl WatermarkClient {
 
     /// Serve the events librdkafka queued since the last call. rdkafka
     /// logs the log events and passes each error event back; those are
-    /// logged at debug, since a failed query reports the same cause. The
-    /// client assigns nothing, so no message can arrive.
+    /// logged at debug, since a failed query reports the same cause. A
+    /// denial among them is not lost: the error callback keeps it for the
+    /// next query that fails. The client assigns nothing, so no message
+    /// can arrive.
     fn drain_events(&self) {
         for _ in 0..WATERMARK_CLIENT_MAX_ERRORS_PER_DRAIN {
             match self.consumer.poll(WATERMARK_CLIENT_DRAIN_POLL) {
@@ -295,7 +489,7 @@ fn watermark(w: i64, topic: &str, partition: i32) -> Result<u64, KafkaError> {
 
 #[derive(Debug, Clone)]
 pub struct KafkaSourceConfig {
-    pub bootstrap_servers: String,
+    pub connection: KafkaConnection,
     pub group_id: String,
     pub topic: String,
     pub partition: i32,
@@ -304,13 +498,13 @@ pub struct KafkaSourceConfig {
 
 impl KafkaSourceConfig {
     pub fn new(
-        bootstrap_servers: impl Into<String>,
+        connection: impl Into<KafkaConnection>,
         group_id: impl Into<String>,
         topic: impl Into<String>,
         partition: i32,
     ) -> Self {
         Self {
-            bootstrap_servers: bootstrap_servers.into(),
+            connection: connection.into(),
             group_id: group_id.into(),
             topic: topic.into(),
             partition,
@@ -320,8 +514,9 @@ impl KafkaSourceConfig {
 }
 
 pub struct KafkaSource {
-    consumer: Arc<StreamConsumer>,
-    bootstrap_servers: String,
+    consumer: Arc<StreamConsumer<EventContext>>,
+    events: Arc<ClientEvents>,
+    connection: KafkaConnection,
     group_id: String,
     topic: String,
     partition: i32,
@@ -345,10 +540,9 @@ pub struct KafkaSource {
 /// unnoticed. The legacy Java worker used `earliest`; it also failed
 /// whenever the destination did not match, which a hole-tolerant
 /// destination no longer does.
-fn consumer_config(bootstrap_servers: &str, group_id: &str) -> ClientConfig {
-    let mut cfg = ClientConfig::new();
-    cfg.set("bootstrap.servers", bootstrap_servers)
-        .set("group.id", group_id)
+fn consumer_config(conn: &KafkaConnection, group_id: &str) -> ClientConfig {
+    let mut cfg = conn.client_config();
+    cfg.set("group.id", group_id)
         .set("enable.auto.commit", "false")
         .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "error");
@@ -357,18 +551,29 @@ fn consumer_config(bootstrap_servers: &str, group_id: &str) -> ClientConfig {
 
 impl KafkaSource {
     pub fn open(cfg: KafkaSourceConfig) -> Result<Self, KafkaError> {
-        let consumer: StreamConsumer = consumer_config(&cfg.bootstrap_servers, &cfg.group_id)
-            .create()
-            .map_err(|e| KafkaError::Init(e.to_string()))?;
+        let context = EventContext::default();
+        let events = context.events();
+        let consumer: StreamConsumer<EventContext> =
+            consumer_config(&cfg.connection, &cfg.group_id)
+                .create_with_context(context)
+                .map_err(|e| KafkaError::Init(e.to_string()))?;
         Ok(Self {
             consumer: Arc::new(consumer),
-            bootstrap_servers: cfg.bootstrap_servers,
+            events,
+            connection: cfg.connection,
             group_id: cfg.group_id,
             topic: cfg.topic,
             partition: cfg.partition,
             poll_timeout: cfg.poll_timeout,
             last_stored_offset: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// What a denial of this source's requests is about.
+    fn scope(&self) -> Scope<'_> {
+        Scope::new(&self.connection)
+            .topic(&self.topic)
+            .group(&self.group_id)
     }
 
     /// Hand the supervisor's periodic commit task a shared handle
@@ -396,7 +601,7 @@ impl KafkaSource {
 /// safe; every clone observes the same monotonic guard.
 #[derive(Clone)]
 pub struct KafkaCommitHandle {
-    consumer: Arc<StreamConsumer>,
+    consumer: Arc<StreamConsumer<EventContext>>,
     topic: String,
     partition: i32,
     last_stored_offset: Arc<AtomicU64>,
@@ -464,7 +669,7 @@ impl KafkaCommitHandle {
 /// [`Source::commit_through`] (called via `&mut KafkaSource`) and
 /// [`KafkaCommitHandle::commit_through`] (called via `&self`).
 fn stage_offset(
-    consumer: &StreamConsumer,
+    consumer: &StreamConsumer<EventContext>,
     topic: &str,
     partition: i32,
     last_stored_offset: &AtomicU64,
@@ -513,17 +718,39 @@ impl Source for KafkaSource {
     }
 
     async fn poll_one(&mut self) -> Result<Option<Record>, SourceError> {
+        let scope = self.scope();
         match tokio::time::timeout(self.poll_timeout, self.consumer.recv()).await {
-            Ok(Ok(borrowed)) => Ok(Some(borrowed_to_record(&borrowed))),
+            Ok(Ok(borrowed)) => {
+                // A denial that reached the error callback while records
+                // flow is as final as one on an idle partition. A refused
+                // login is over, as records arrive.
+                after_record(&self.events, &scope)?;
+                Ok(Some(borrowed_to_record(&borrowed)))
+            }
             // `auto.offset.reset=error` reports a position the broker
-            // no longer has as AutoOffsetReset.
+            // no longer has as AutoOffsetReset. A missing ACL on the topic
+            // or the group, or a refused login, is an error event of its
+            // own: the mirror is denied for as long as it is not changed.
             Ok(Err(e)) => Err(match e.rdkafka_error_code() {
                 Some(RDKafkaErrorCode::AutoOffsetReset | RDKafkaErrorCode::OffsetOutOfRange) => {
                     SourceError::PositionLost(e.to_string())
                 }
-                _ => SourceError::Transport(e.to_string()),
+                _ => match Denial::of_error(&e) {
+                    Some(denial) => SourceError::Denied(denial.message(&scope, &e.to_string())),
+                    // An error event can come before the denial that
+                    // explains it (all brokers down, after a refused login).
+                    None => match self.events.take_error(&scope) {
+                        Some(denied) => source_error("poll", denied),
+                        None => SourceError::Transport(e.to_string()),
+                    },
+                },
             }),
-            Err(_elapsed) => Ok(None),
+            // Nothing arrived. A denial that reached only the error
+            // callback ends the idle wait too.
+            Err(_elapsed) => match self.events.take_error(&scope) {
+                Some(denied) => Err(source_error("poll", denied)),
+                None => Ok(None),
+            },
         }
     }
 
@@ -546,28 +773,28 @@ impl Source for KafkaSource {
         // gate in mirror-bin: a fresh `BaseConsumer` whose own
         // poll loop drives the metadata fetch synchronously inside
         // the call.
-        let bootstrap = self.bootstrap_servers.clone();
+        let conn = self.connection.clone();
         let topic = self.topic.clone();
         let partition = self.partition;
         let low = tokio::task::spawn_blocking(move || {
-            fetch_low_watermark(&bootstrap, &topic, partition, DEFAULT_WATERMARK_TIMEOUT)
+            fetch_low_watermark(&conn, &topic, partition, DEFAULT_WATERMARK_TIMEOUT)
         })
         .await
         .map_err(|e| SourceError::Transport(format!("low_watermark join: {e}")))?
-        .map_err(|e| SourceError::Transport(format!("fetch_low_watermark: {e}")))?;
+        .map_err(|e| source_error("fetch_low_watermark", e))?;
         Ok(low)
     }
 
     async fn high_watermark(&mut self) -> Result<u64, SourceError> {
-        let bootstrap = self.bootstrap_servers.clone();
+        let conn = self.connection.clone();
         let topic = self.topic.clone();
         let partition = self.partition;
         let high = tokio::task::spawn_blocking(move || {
-            fetch_high_watermark(&bootstrap, &topic, partition, DEFAULT_WATERMARK_TIMEOUT)
+            fetch_high_watermark(&conn, &topic, partition, DEFAULT_WATERMARK_TIMEOUT)
         })
         .await
         .map_err(|e| SourceError::Transport(format!("high_watermark join: {e}")))?
-        .map_err(|e| SourceError::Transport(format!("fetch_high_watermark: {e}")))?;
+        .map_err(|e| source_error("fetch_high_watermark", e))?;
         Ok(high)
     }
 
@@ -592,22 +819,39 @@ impl Source for KafkaSource {
         // `fetch_committed_offset` helper so the supervisor's
         // startup path can read the value without instantiating a
         // full `KafkaSource`.
-        let bootstrap = self.bootstrap_servers.clone();
+        let conn = self.connection.clone();
         let group_id = self.group_id.clone();
         let topic = self.topic.clone();
         let partition = self.partition;
         tokio::task::spawn_blocking(move || {
             fetch_committed_offset(
-                &bootstrap,
+                &conn,
                 &group_id,
                 &topic,
                 partition,
                 DEFAULT_WATERMARK_TIMEOUT,
             )
-            .map_err(|e| SourceError::Transport(format!("fetch_committed_offset: {e}")))
+            .map_err(|e| source_error("fetch_committed_offset", e))
         })
         .await
         .map_err(|e| SourceError::Transport(format!("committed join: {e}")))?
+    }
+}
+
+/// A failed call of the source: a denial ends the mirror, anything else
+/// is transport and can pass.
+fn source_error(call: &str, e: KafkaError) -> SourceError {
+    match e {
+        KafkaError::Denied(message) => SourceError::Denied(message),
+        e => SourceError::Transport(format!("{call}: {e}")),
+    }
+}
+
+/// A failed call of the sink, as [`source_error`].
+fn sink_error(call: &str, e: KafkaError) -> SinkError {
+    match e {
+        KafkaError::Denied(message) => SinkError::Denied(message),
+        e => SinkError::Transport(format!("{call}: {e}")),
     }
 }
 
@@ -646,7 +890,7 @@ fn borrowed_to_record(msg: &rdkafka::message::BorrowedMessage<'_>) -> Record {
 
 #[derive(Debug, Clone)]
 pub struct KafkaSinkConfig {
-    pub bootstrap_servers: String,
+    pub connection: KafkaConnection,
     pub topic: String,
     pub partition: i32,
     pub watermark_timeout: Duration,
@@ -678,12 +922,12 @@ pub enum TimestampMode {
 
 impl KafkaSinkConfig {
     pub fn new(
-        bootstrap_servers: impl Into<String>,
+        connection: impl Into<KafkaConnection>,
         topic: impl Into<String>,
         partition: i32,
     ) -> Self {
         Self {
-            bootstrap_servers: bootstrap_servers.into(),
+            connection: connection.into(),
             topic: topic.into(),
             partition,
             watermark_timeout: DEFAULT_WATERMARK_TIMEOUT,
@@ -705,10 +949,9 @@ impl KafkaSinkConfig {
 /// `acks=all`, idempotence off and one request in flight are the legacy
 /// Java worker's settings (MirrorProducer.java): the deployment that this
 /// replaces chose them, and the gate makes ordering explicit.
-fn producer_config(bootstrap_servers: &str) -> ClientConfig {
-    let mut cfg = ClientConfig::new();
-    cfg.set("bootstrap.servers", bootstrap_servers)
-        .set("acks", "all")
+fn producer_config(conn: &KafkaConnection) -> ClientConfig {
+    let mut cfg = conn.client_config();
+    cfg.set("acks", "all")
         .set("enable.idempotence", "false")
         .set("max.in.flight.requests.per.connection", "1")
         .set("message.send.max.retries", "0");
@@ -716,7 +959,9 @@ fn producer_config(bootstrap_servers: &str) -> ClientConfig {
 }
 
 pub struct KafkaSink {
-    producer: FutureProducer,
+    producer: FutureProducer<EventContext>,
+    events: Arc<ClientEvents>,
+    connection: KafkaConnection,
     watermark_client: Arc<WatermarkClient>,
     topic: String,
     partition: i32,
@@ -733,12 +978,16 @@ pub struct KafkaSink {
 
 impl KafkaSink {
     pub fn open(cfg: KafkaSinkConfig) -> Result<Self, KafkaError> {
-        let producer: FutureProducer = producer_config(&cfg.bootstrap_servers)
-            .create()
+        let context = EventContext::default();
+        let events = context.events();
+        let producer: FutureProducer<EventContext> = producer_config(&cfg.connection)
+            .create_with_context(context)
             .map_err(|e| KafkaError::Init(e.to_string()))?;
-        let watermark_client = WatermarkClient::new(&cfg.bootstrap_servers)?;
+        let watermark_client = WatermarkClient::new(&cfg.connection)?;
         Ok(Self {
             producer,
+            events,
+            connection: cfg.connection,
             watermark_client: Arc::new(watermark_client),
             topic: cfg.topic,
             partition: cfg.partition,
@@ -758,7 +1007,12 @@ impl KafkaSink {
         tokio::task::spawn_blocking(move || client.high_watermark(&topic, partition, timeout))
             .await
             .map_err(|e| SinkError::Transport(format!("join: {e}")))?
-            .map_err(|e| SinkError::Transport(format!("destination high watermark: {e}")))
+            .map_err(|e| sink_error("destination high watermark", e))
+    }
+
+    /// What a denial of this sink's requests is about.
+    fn scope(&self) -> Scope<'_> {
+        Scope::new(&self.connection).topic(&self.topic)
     }
 }
 
@@ -816,8 +1070,23 @@ impl Sink for KafkaSink {
             .producer
             .send(fr, Timeout::Never)
             .await
-            .map_err(|(e, _msg)| SinkError::Transport(e.to_string()))?;
+            .map_err(|(e, _msg)| {
+                // A refused topic is the delivery error; a refused login
+                // leaves the message timing out, and only the error
+                // callback says why.
+                let scope = self.scope();
+                match Denial::of_error(&e) {
+                    Some(denial) => SinkError::Denied(denial.message(&scope, &e.to_string())),
+                    None => match self.events.take_error(&scope) {
+                        Some(denied) => sink_error("produce", denied),
+                        None => SinkError::Transport(e.to_string()),
+                    },
+                }
+            })?;
 
+        // The credential works: a denial recorded earlier, while the
+        // broker's ACLs or credentials were not all in place, is over.
+        self.events.take();
         if (delivery.offset as u64) != record.source_offset {
             return Err(SinkError::Transport(format!(
                 "produced offset {} != source offset {}",
@@ -873,11 +1142,83 @@ pub enum KafkaError {
     /// What was to be read is no longer in the topic.
     #[error("kafka read: {0}")]
     Gone(String),
+    /// The broker refused the credential, or a request made with it: a
+    /// wrong password, or a missing ACL on a topic, a group or the
+    /// cluster. The message names what, and the cluster. Trying again
+    /// repeats it.
+    #[error("kafka denied: {0}")]
+    Denied(String),
 }
 
 #[cfg(test)]
 mod tests {
     use rdkafka::config::ClientConfig;
+
+    /// What the events say of a source that has just received a record:
+    /// a refused group or topic ends it, a login that was refused and has
+    /// worked since does not, and a transient error was never recorded.
+    #[test]
+    fn a_record_after_a_denial_is_a_denial_except_for_a_login() {
+        use super::after_record;
+        use crate::denial::{ClientEvents, Denial, Scope};
+        let conn = crate::KafkaConnection::new("kafka:9092");
+        let scope = Scope::new(&conn).topic("ops").group("mirror-ops");
+        let events = ClientEvents::default();
+        assert!(after_record(&events, &scope).is_ok());
+        events.note(Denial::Authentication, "refused at the start");
+        assert!(after_record(&events, &scope).is_ok());
+        assert!(events.take().is_none(), "the login's denial is taken");
+        events.note(Denial::Group, "Group authorization failed");
+        let err = after_record(&events, &scope).expect_err("a refused group");
+        assert!(
+            matches!(&err, mirror_core::SourceError::Denied(m)
+                if m.contains("consumer group mirror-ops on kafka:9092")),
+            "{err:?}"
+        );
+        assert!(!err.is_transient());
+        assert!(after_record(&events, &scope).is_ok(), "taken once");
+    }
+
+    /// A refusal ends the mirror, whichever side it is on; the rest of
+    /// what a call can fail with passes, and is retried.
+    #[test]
+    fn a_denied_call_is_not_transport_and_the_rest_is() {
+        use super::{sink_error, source_error, KafkaError};
+        let denied = || KafkaError::Denied("topic ops on k:9092".into());
+        let source = source_error("fetch_high_watermark", denied());
+        assert!(
+            matches!(&source, mirror_core::SourceError::Denied(m) if m == "topic ops on k:9092"),
+            "{source:?}"
+        );
+        assert!(!source.is_transient());
+        let sink = sink_error("destination high watermark", denied());
+        assert!(
+            matches!(&sink, mirror_core::SinkError::Denied(m) if m == "topic ops on k:9092"),
+            "{sink:?}"
+        );
+        assert!(!sink.is_transient());
+        for passing in [
+            KafkaError::Init("fetch_watermarks: AllBrokersDown".into()),
+            KafkaError::Read("timed out".into()),
+        ] {
+            let source = source_error("fetch_low_watermark", passing);
+            assert!(source.is_transient(), "{source:?}");
+        }
+        let sink = sink_error("destination high watermark", KafkaError::Read("t".into()));
+        assert!(sink.is_transient(), "{sink:?}");
+    }
+
+    /// The user is named, and the password never.
+    #[test]
+    fn a_connection_describes_itself_without_its_password() {
+        let plain = super::KafkaConnection::new("k:9092");
+        assert_eq!(plain.describe(), "k:9092");
+        let secured = plain.with_properties([
+            ("sasl.username".to_string(), "u".to_string()),
+            ("sasl.password".to_string(), "p4ssw0rd".to_string()),
+        ]);
+        assert_eq!(secured.describe(), "k:9092 (user u)");
+    }
 
     #[test]
     fn a_committed_offset_is_a_position_or_no_commit() {
@@ -902,7 +1243,7 @@ mod tests {
 
     #[test]
     fn source_fails_on_a_lost_position_instead_of_jumping() {
-        let native = super::consumer_config("localhost:9092", "g")
+        let native = super::consumer_config(&"localhost:9092".into(), "g")
             .create_native_config()
             .expect("native config");
         assert_eq!(native.get("auto.offset.reset").unwrap(), "error");
@@ -911,7 +1252,7 @@ mod tests {
 
     #[test]
     fn producer_never_retries_beneath_the_gate() {
-        let native = super::producer_config("localhost:9092")
+        let native = super::producer_config(&"localhost:9092".into())
             .create_native_config()
             .expect("native config");
         let get = |k: &str| native.get(k).expect(k);
@@ -924,7 +1265,8 @@ mod tests {
     /// A broker out of reach queues error events in the watermark client.
     /// They must reach the queue the client drains: nobody else polls
     /// it, and a queue that is never served grows for as long as the
-    /// broker stays away.
+    /// broker stays away. A query that fails serves them too, for a
+    /// denial among them.
     #[test]
     fn the_watermark_client_drains_the_events_of_a_failed_query() {
         use rdkafka::consumer::Consumer;
@@ -936,17 +1278,131 @@ mod tests {
             n
         };
         // Port 1 on loopback refuses connections.
-        let client = super::WatermarkClient::new("127.0.0.1:1").expect("client");
-        let err = client
-            .high_watermark("t", 0, std::time::Duration::from_millis(500))
+        let client = super::WatermarkClient::new(&"127.0.0.1:1".into()).expect("client");
+        // A query that no one serves the events of: the queue has them.
+        client
+            .consumer
+            .fetch_watermarks("t", 0, std::time::Duration::from_millis(500))
             .expect_err("no broker listens on 127.0.0.1:1");
-        assert!(err.to_string().contains("fetch_watermarks"), "{err}");
         assert!(
             queued(&client) > 0,
             "the refused connections queued no event"
         );
         client.drain_events();
         assert_eq!(queued(&client), 0, "the drain left events in the queue");
+        // The client's own query serves the events of its failure, to look
+        // for a denial among them.
+        let err = client
+            .high_watermark("t", 0, std::time::Duration::from_millis(500))
+            .expect_err("no broker listens on 127.0.0.1:1");
+        assert!(err.to_string().contains("fetch_watermarks"), "{err}");
+        assert!(
+            !matches!(err, super::KafkaError::Denied(_)),
+            "a refused connection is not a denial: {err}"
+        );
+        assert_eq!(queued(&client), 0, "the failed query left events queued");
+    }
+
+    /// A cluster where every client authenticates with SCRAM over TLS
+    /// needs librdkafka built with OpenSSL: without it, librdkafka
+    /// refuses `security.protocol=SASL_SSL` and `sasl.mechanism=SCRAM-*`.
+    #[test]
+    fn librdkafka_has_tls_and_scram() {
+        let features = ClientConfig::new()
+            .create_native_config()
+            .expect("native config")
+            .get("builtin.features")
+            .expect("builtin.features");
+        let features: Vec<&str> = features.split(',').collect();
+        for feature in ["ssl", "sasl_scram", "sasl_plain"] {
+            assert!(
+                features.contains(&feature),
+                "librdkafka lacks {feature}: builtin.features = {features:?}"
+            );
+        }
+        let pem = "-----BEGIN CERTIFICATE-----\nnot a certificate\n-----END CERTIFICATE-----\n";
+        let conn = super::KafkaConnection::new("localhost:9095").with_properties(
+            [
+                ("security.protocol", "SASL_SSL"),
+                ("sasl.mechanism", "SCRAM-SHA-512"),
+                ("sasl.username", "u"),
+                ("sasl.password", "p"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        super::consumer_config(&conn, "g")
+            .create_native_config()
+            .expect("librdkafka accepts SASL_SSL with SCRAM-SHA-512");
+        // A CA that is not PEM is refused when the client is created.
+        let bad_ca = conn.with_properties([("ssl.ca.pem".to_string(), pem.to_string())]);
+        let err = super::producer_config(&bad_ca)
+            .create::<rdkafka::producer::BaseProducer>()
+            .err()
+            .expect("a CA that is not a certificate is refused");
+        assert!(err.to_string().contains("ssl.ca.pem"), "{err}");
+    }
+
+    /// The connection's properties reach every client, the client's own
+    /// fixed properties win over them, and `Debug` hides the secrets.
+    #[test]
+    fn connection_properties_reach_the_clients_and_secrets_stay_hidden() {
+        let conn = super::KafkaConnection::new("b:9095").with_properties(
+            [
+                ("security.protocol", "SASL_PLAINTEXT"),
+                ("sasl.mechanism", "SCRAM-SHA-512"),
+                ("sasl.username", "ns.access"),
+                ("sasl.password", "hunter2"),
+                ("client.rack", "zone-a"),
+                ("acks", "1"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        let consumer = super::consumer_config(&conn, "g")
+            .create_native_config()
+            .expect("native config");
+        assert_eq!(consumer.get("bootstrap.servers").unwrap(), "b:9095");
+        assert_eq!(consumer.get("security.protocol").unwrap(), "sasl_plaintext");
+        assert_eq!(consumer.get("sasl.username").unwrap(), "ns.access");
+        assert_eq!(consumer.get("client.rack").unwrap(), "zone-a");
+        assert_eq!(consumer.get("auto.offset.reset").unwrap(), "error");
+        let producer = super::producer_config(&conn)
+            .create_native_config()
+            .expect("native config");
+        assert_eq!(producer.get("sasl.mechanisms").unwrap(), "SCRAM-SHA-512");
+        assert_eq!(
+            producer.get("acks").unwrap(),
+            "-1",
+            "the producer's own acks"
+        );
+
+        let debug = format!("{conn:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("sasl.password"), "{debug}");
+        assert!(debug.contains("ns.access"), "{debug}");
+
+        // Every secret property, and the CA, by name only.
+        let secrets = conn.with_properties(
+            super::SECRET_PROPERTIES
+                .iter()
+                .map(|k| (k.to_string(), format!("secret-of-{k}")))
+                .chain([(
+                    "ssl.ca.pem".to_string(),
+                    "-----BEGIN CERTIFICATE-----".to_string(),
+                )]),
+        );
+        let debug = format!("{secrets:?}");
+        for k in super::SECRET_PROPERTIES {
+            assert!(debug.contains(k), "{k} missing: {debug}");
+        }
+        assert!(!debug.contains("secret-of-"), "{debug}");
+        assert!(!debug.contains("BEGIN CERTIFICATE"), "{debug}");
+        assert!(debug.contains("\"ssl.ca.pem\", \"<pem>\""), "{debug}");
+        // Each secret property, and the password set above.
+        assert_eq!(
+            debug.matches("<redacted>").count(),
+            super::SECRET_PROPERTIES.len() + 1,
+            "{debug}"
+        );
     }
 
     /// Producers on the topics we mirror compress batches with gzip or

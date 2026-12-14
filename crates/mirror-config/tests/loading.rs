@@ -28,6 +28,8 @@ fn parses_minimal_kafka_config() {
                 name: "operations".into(),
                 source: KafkaSource {
                     bootstrap_servers: "kafka-source:9092".into(),
+                    security: None,
+                    client_rack: None,
                     group_id: None,
                 },
                 topic: "operations-v1".into(),
@@ -35,6 +37,7 @@ fn parses_minimal_kafka_config() {
                 destinations: vec![Destination::Kafka(KafkaDestination {
                     name: None,
                     bootstrap_servers: "redpanda:9092".into(),
+                    security: None,
                     topic: None,
                     affects_readiness: true,
                 })],

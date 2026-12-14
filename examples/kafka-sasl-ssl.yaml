@@ -1,0 +1,57 @@
+# yaml-language-server: $schema=../schemas/mirror-v3.config.schema.json
+#
+# A Kafka to Kafka mirror on a cluster where every client authenticates
+# with SCRAM and connects over TLS, with a credential per topic. Each
+# credential comes from a client Secret with the keys bootstrap, topic,
+# mechanism, securityProtocol, username, password and, on a cluster with
+# TLS, ca.crt, mapped to env in the Deployment (the Secret's topic could
+# fill `topic` the same way; here it is written out):
+#
+#   env:
+#   - name: KAFKA_BOOTSTRAP
+#     valueFrom: { secretKeyRef: { name: ops-reader, key: bootstrap } }
+#   - name: KAFKA_SECURITY_PROTOCOL
+#     valueFrom: { secretKeyRef: { name: ops-reader, key: securityProtocol } }
+#   - name: KAFKA_SASL_MECHANISM
+#     valueFrom: { secretKeyRef: { name: ops-reader, key: mechanism } }
+#   - name: SOURCE_USERNAME
+#     valueFrom: { secretKeyRef: { name: ops-reader, key: username } }
+#   - name: SOURCE_PASSWORD
+#     valueFrom: { secretKeyRef: { name: ops-reader, key: password } }
+#   - name: KAFKA_CA_PEM
+#     valueFrom: { secretKeyRef: { name: ops-reader, key: ca.crt, optional: true } }
+#   - name: DEST_USERNAME   # and DEST_PASSWORD, from the destination topic's Secret
+#     ...
+#   - name: POD_ZONE
+#     valueFrom: { fieldRef: { fieldPath: "metadata.labels['topology.kubernetes.io/zone']" } }
+#
+# The same config serves SASL_PLAINTEXT, where the Secret has no ca.crt.
+# The defaults below only let `mirror-v3 validate` run without the env.
+
+mirrors:
+  - name: ops
+    source:
+      bootstrap-servers: ${KAFKA_BOOTSTRAP:-bootstrap.kafka:9095}
+      # A credential's grants cover consumer groups with its prefix.
+      group-id: site-a.mirror-v3-ops
+      client-rack: ${POD_ZONE:-}
+      security:
+        protocol: ${KAFKA_SECURITY_PROTOCOL:-SASL_SSL}
+        sasl:
+          mechanism: ${KAFKA_SASL_MECHANISM:-SCRAM-SHA-512}
+          username-env: SOURCE_USERNAME
+          password-env: SOURCE_PASSWORD
+        ca-pem-env: KAFKA_CA_PEM
+    topic: site-a.ops
+    partition: 0
+    destinations:
+      - type: kafka
+        bootstrap-servers: ${KAFKA_BOOTSTRAP:-bootstrap.kafka:9095}
+        topic: site-a.ops-copy
+        security:
+          protocol: ${KAFKA_SECURITY_PROTOCOL:-SASL_SSL}
+          sasl:
+            mechanism: ${KAFKA_SASL_MECHANISM:-SCRAM-SHA-512}
+            username-env: DEST_USERNAME
+            password-env: DEST_PASSWORD
+          ca-pem-env: KAFKA_CA_PEM

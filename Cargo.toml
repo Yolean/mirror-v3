@@ -43,7 +43,10 @@ clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rdkafka = { version = "0.39", default-features = false, features = ["cmake-build", "tokio", "libz-static", "zstd"] }
+# `ssl` builds librdkafka with OpenSSL, linked dynamically (libssl3 is in
+# the runtime image): TLS, and SASL SCRAM, which librdkafka implements
+# with OpenSSL's primitives.
+rdkafka = { version = "0.39", default-features = false, features = ["cmake-build", "tokio", "libz-static", "zstd", "ssl"] }
 async-trait = "0.1"
 testcontainers = "0.27"
 portpicker = "0.1"

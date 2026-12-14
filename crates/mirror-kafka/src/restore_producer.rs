@@ -32,13 +32,16 @@ use mirror_core::{ColumnType, Record, RestoreTarget};
 use rdkafka::admin::{AdminClient, AdminOptions, ResourceSpecifier};
 use rdkafka::client::{ClientContext, DefaultClientContext};
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::consumer::Consumer;
 use rdkafka::error::{KafkaError as RdKafkaError, RDKafkaErrorCode};
 use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
 use rdkafka::statistics::Statistics;
 use rdkafka::util::Timeout;
 
-use crate::{build_headers, KafkaError};
+use crate::denial::{
+    call_serving_events, topic_refusal, ClientEvents, Denial, EventConsumer, EventContext, Scope,
+};
+use crate::{build_headers, KafkaConnection, KafkaError};
 
 /// Records sent and not yet acknowledged, at most. librdkafka's own
 /// queue holds 100000 by default; this keeps memory bounded well below
@@ -75,12 +78,11 @@ const REQUEST_OVERHEAD: u64 = 64 * 1024;
 /// is the size librdkafka counted. `message.max.bytes`, librdkafka's
 /// limit on a request and on a single record, must leave room for that
 /// batch.
-fn restore_producer_config(bootstrap_servers: &str, max_message_bytes: u64) -> ClientConfig {
+fn restore_producer_config(conn: &KafkaConnection, max_message_bytes: u64) -> ClientConfig {
     let batch_size = max_message_bytes.min(i32::MAX as u64);
     let request_size = (batch_size + REQUEST_OVERHEAD).clamp(1_000_000, 1_000_000_000);
-    let mut cfg = ClientConfig::new();
-    cfg.set("bootstrap.servers", bootstrap_servers)
-        .set("enable.idempotence", "true")
+    let mut cfg = conn.client_config();
+    cfg.set("enable.idempotence", "true")
         .set("enable.gapless.guarantee", "true")
         .set("acks", "all")
         .set("max.in.flight.requests.per.connection", "5")
@@ -97,40 +99,53 @@ fn restore_producer_config(bootstrap_servers: &str, max_message_bytes: u64) -> C
 /// from the broker default; if a broker leaves it out, the broker's
 /// `message.max.bytes` is that default.
 pub async fn fetch_max_message_bytes(
-    bootstrap: &str,
+    conn: &KafkaConnection,
     topic: &str,
     timeout: Duration,
 ) -> Result<u64, KafkaError> {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
+    // The metadata query comes first, on a client whose events are
+    // served: a refused login is reported to the error callback only,
+    // which nothing serves on an admin client, and the admin requests
+    // would time out without saying why. The same query finds a topic
+    // the credential may not describe.
+    let broker = {
+        let (conn, name) = (conn.clone(), topic.to_string());
+        tokio::task::spawn_blocking(move || first_broker(&conn, &name, timeout))
+            .await
+            .map_err(|e| KafkaError::Read(format!("join: {e}")))??
+    };
+    let admin: AdminClient<DefaultClientContext> = conn
+        .client_config()
         .create()
         .map_err(|e| KafkaError::Init(e.to_string()))?;
+    let scope = Scope::new(conn).topic(topic);
+    // A refusal of the config is the answer's error code.
+    let failed = |what: String, e: DescribeFailure| -> KafkaError {
+        match e.code.and_then(Denial::of_code) {
+            Some(denial) => scope.denied(denial, &e.text),
+            None => KafkaError::Read(format!("{what}: {}", e.text)),
+        }
+    };
     let opts = AdminOptions::new().request_timeout(Some(timeout));
-    let described = describe_one(&admin, ResourceSpecifier::Topic(topic), &opts)
-        .await
-        .map_err(|e| KafkaError::Read(format!("topic {topic}'s config: {e}")))?;
+    let described = describe_one(
+        &admin,
+        ResourceSpecifier::Topic(topic),
+        &opts,
+        RDKafkaErrorCode::TopicAuthorizationFailed,
+    )
+    .await
+    .map_err(|e| failed(format!("topic {topic}'s config"), e))?;
     if let Some(value) = described.get("max.message.bytes") {
         return parse_bytes(topic, "max.message.bytes", value.value.as_deref());
     }
-    let (bootstrap, name) = (bootstrap.to_string(), topic.to_string());
-    let broker = tokio::task::spawn_blocking(move || -> Result<i32, KafkaError> {
-        let consumer: BaseConsumer = ClientConfig::new()
-            .set("bootstrap.servers", &bootstrap)
-            .create()
-            .map_err(|e| KafkaError::Init(e.to_string()))?;
-        let md = consumer
-            .fetch_metadata(Some(&name), Timeout::After(timeout))
-            .map_err(|e| KafkaError::Read(format!("metadata of {name}: {e}")))?;
-        md.brokers()
-            .first()
-            .map(|b| b.id())
-            .ok_or_else(|| KafkaError::Read(format!("metadata of {name}: no brokers")))
-    })
+    let described = describe_one(
+        &admin,
+        ResourceSpecifier::Broker(broker),
+        &opts,
+        RDKafkaErrorCode::ClusterAuthorizationFailed,
+    )
     .await
-    .map_err(|e| KafkaError::Read(format!("join: {e}")))??;
-    let described = describe_one(&admin, ResourceSpecifier::Broker(broker), &opts)
-        .await
-        .map_err(|e| KafkaError::Read(format!("broker {broker}'s config: {e}")))?;
+    .map_err(|e| failed(format!("broker {broker}'s config"), e))?;
     parse_bytes(
         topic,
         "message.max.bytes (the broker default, as the topic has no max.message.bytes)",
@@ -140,19 +155,93 @@ pub async fn fetch_max_message_bytes(
     )
 }
 
+/// The id of a broker of the cluster, from the metadata of `topic`, which
+/// a credential that may not describe the topic is refused.
+fn first_broker(conn: &KafkaConnection, topic: &str, timeout: Duration) -> Result<i32, KafkaError> {
+    let scope = Scope::new(conn).topic(topic);
+    let context = EventContext::default();
+    let events = context.events();
+    let consumer: EventConsumer = conn
+        .client_config()
+        .create_with_context(context)
+        .map_err(|e| KafkaError::Init(e.to_string()))?;
+    let md = call_serving_events(
+        &consumer,
+        &events,
+        &scope,
+        timeout,
+        |slice| consumer.fetch_metadata(Some(topic), slice),
+        |e| KafkaError::Read(format!("topic {topic}'s config: metadata: {e}")),
+    )?;
+    if let Some(denied) = topic_refusal(&md, &scope) {
+        return Err(denied);
+    }
+    // A topic that is not there is not a refusal, though the broker may
+    // refuse its config just the same (Redpanda does): the answer without
+    // entries that `describe_one` reads as a refusal is only one for a
+    // topic that exists.
+    if let Some(code) = md
+        .topics()
+        .iter()
+        .filter(|t| t.name() == topic)
+        .find_map(|t| t.error())
+    {
+        return Err(KafkaError::Read(format!(
+            "topic {topic}'s config: metadata: {}",
+            RDKafkaErrorCode::from(code)
+        )));
+    }
+    md.brokers()
+        .first()
+        .map(|b| b.id())
+        .ok_or_else(|| KafkaError::Read(format!("topic {topic}'s config: metadata: no brokers")))
+}
+
+/// Why a config could not be described: the broker's error code for the
+/// resource, when it gave one, and the words.
+struct DescribeFailure {
+    code: Option<RDKafkaErrorCode>,
+    text: String,
+}
+
+/// The config of one resource. rust-rdkafka reports a resource the broker
+/// refused as an `Ok` without entries, whatever the error code of the
+/// resource was; a resource that exists has entries (every config has a
+/// default), so `refused` is the code of an answer without any.
 async fn describe_one(
     admin: &AdminClient<DefaultClientContext>,
     resource: ResourceSpecifier<'_>,
     opts: &AdminOptions,
-) -> Result<rdkafka::admin::ConfigResource, String> {
-    admin
+    refused: RDKafkaErrorCode,
+) -> Result<rdkafka::admin::ConfigResource, DescribeFailure> {
+    let results = admin
         .describe_configs(&[resource], opts)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| DescribeFailure {
+            code: e.rdkafka_error_code(),
+            text: e.to_string(),
+        })?;
+    results
         .into_iter()
         .next()
-        .ok_or_else(|| "the broker described nothing".to_string())?
-        .map_err(|e| e.to_string())
+        .ok_or_else(|| DescribeFailure {
+            code: None,
+            text: "the broker described nothing".to_string(),
+        })?
+        .map_err(|code| DescribeFailure {
+            code: Some(code),
+            text: code.to_string(),
+        })
+        .and_then(|described| {
+            if described.entries.is_empty() {
+                Err(DescribeFailure {
+                    code: Some(refused),
+                    text: format!("{refused} (the broker described no config at all)"),
+                })
+            } else {
+                Ok(described)
+            }
+        })
 }
 
 fn parse_bytes(topic: &str, name: &str, value: Option<&str>) -> Result<u64, KafkaError> {
@@ -210,10 +299,15 @@ struct BatchStats {
     most_records: AtomicU64,
 }
 
-/// Each report covers the batches since the one before.
-struct StatsContext(Arc<BatchStats>);
+/// Each report covers the batches since the one before. Errors go to
+/// the [`EventContext`], which keeps a denial.
+struct StatsContext(Arc<BatchStats>, EventContext);
 
 impl ClientContext for StatsContext {
+    fn error(&self, error: RdKafkaError, reason: &str) {
+        self.1.error(error, reason);
+    }
+
     fn stats(&self, statistics: Statistics) {
         let s = &self.0;
         if let Some(t) = statistics.topics.get(&s.topic) {
@@ -230,7 +324,8 @@ impl ClientContext for StatsContext {
 
 pub struct RestoreProducer {
     producer: FutureProducer<StatsContext>,
-    bootstrap_servers: String,
+    events: Arc<ClientEvents>,
+    connection: KafkaConnection,
     topic: String,
     partition: i32,
     keys: ColumnType,
@@ -248,24 +343,23 @@ impl RestoreProducer {
     /// (and logged). `keys` and `values` are the mirror's column types,
     /// which every key and value must satisfy before it is sent.
     pub async fn open(
-        bootstrap_servers: impl Into<String>,
+        connection: impl Into<KafkaConnection>,
         topic: impl Into<String>,
         partition: i32,
         keys: ColumnType,
         values: ColumnType,
     ) -> Result<Self, KafkaError> {
-        let bootstrap_servers = bootstrap_servers.into();
+        let connection = connection.into();
         let topic = topic.into();
         let max_message_bytes =
-            fetch_max_message_bytes(&bootstrap_servers, &topic, crate::DEFAULT_WATERMARK_TIMEOUT)
-                .await?;
+            fetch_max_message_bytes(&connection, &topic, crate::DEFAULT_WATERMARK_TIMEOUT).await?;
         tracing::info!(
             topic = %topic,
             max_message_bytes,
             "batches are limited to the topic's max.message.bytes"
         );
         Self::with_max_message_bytes(
-            bootstrap_servers,
+            connection,
             topic,
             partition,
             keys,
@@ -276,26 +370,29 @@ impl RestoreProducer {
 
     /// [`Self::open`] with the topic's `max.message.bytes` given.
     pub fn with_max_message_bytes(
-        bootstrap_servers: impl Into<String>,
+        connection: impl Into<KafkaConnection>,
         topic: impl Into<String>,
         partition: i32,
         keys: ColumnType,
         values: ColumnType,
         max_message_bytes: u64,
     ) -> Result<Self, KafkaError> {
-        let bootstrap_servers = bootstrap_servers.into();
+        let connection = connection.into();
         let topic = topic.into();
         let stats = Arc::new(BatchStats {
             topic: topic.clone(),
             ..BatchStats::default()
         });
+        let context = EventContext::default();
+        let events = context.events();
         let producer: FutureProducer<StatsContext> =
-            restore_producer_config(&bootstrap_servers, max_message_bytes)
-                .create_with_context(StatsContext(Arc::clone(&stats)))
+            restore_producer_config(&connection, max_message_bytes)
+                .create_with_context(StatsContext(Arc::clone(&stats), context))
                 .map_err(|e| KafkaError::Init(e.to_string()))?;
         Ok(Self {
             producer,
-            bootstrap_servers,
+            events,
+            connection,
             topic,
             partition,
             keys,
@@ -308,6 +405,20 @@ impl RestoreProducer {
         })
     }
 
+    /// `e` in words, naming what was refused if it is a denial, as a
+    /// failed produce says it only through the error callback when the
+    /// login is what was refused.
+    fn explain(&self, e: &RdKafkaError) -> String {
+        let scope = Scope::new(&self.connection).topic(&self.topic);
+        match Denial::of_error(e) {
+            Some(denial) => KafkaError::Denied(denial.message(&scope, &e.to_string())).to_string(),
+            None => match self.events.take_error(&scope) {
+                Some(denied) => denied.to_string(),
+                None => e.to_string(),
+            },
+        }
+    }
+
     async fn ack_oldest(&mut self) -> Result<(), String> {
         let Some((offset, delivery)) = self.in_flight.pop_front() else {
             return Ok(());
@@ -315,7 +426,9 @@ impl RestoreProducer {
         let delivered = delivery
             .await
             .map_err(|_| format!("offset {offset}: the producer dropped the delivery report"))?
-            .map_err(|(e, _)| format!("offset {offset} was not delivered: {e}"))?;
+            .map_err(|(e, _)| format!("offset {offset} was not delivered: {}", self.explain(&e)))?;
+        // The credential works: a denial recorded earlier is over.
+        self.events.take();
         if delivered.partition != self.partition || delivered.offset != offset as i64 {
             return Err(format!(
                 "sent for offset {offset}, the broker stored it at {}/{} offset {}: another \
@@ -352,12 +465,12 @@ impl RestoreProducer {
 impl RestoreTarget for RestoreProducer {
     /// The partition's high watermark, from the broker.
     async fn high_watermark(&mut self) -> Result<u64, String> {
-        let bootstrap = self.bootstrap_servers.clone();
+        let conn = self.connection.clone();
         let topic = self.topic.clone();
         let partition = self.partition;
         let timeout = self.watermark_timeout;
         tokio::task::spawn_blocking(move || {
-            crate::fetch_high_watermark(&bootstrap, &topic, partition, timeout)
+            crate::fetch_high_watermark(&conn, &topic, partition, timeout)
         })
         .await
         .map_err(|e| format!("join: {e}"))?
@@ -415,7 +528,9 @@ impl RestoreTarget for RestoreProducer {
                 {
                     self.ack_oldest().await?;
                 }
-                Err((e, _)) => return Err(format!("producing offset {offset}: {e}")),
+                Err((e, _)) => {
+                    return Err(format!("producing offset {offset}: {}", self.explain(&e)))
+                }
             }
         }
     }
@@ -427,7 +542,7 @@ impl RestoreTarget for RestoreProducer {
         }
         self.producer
             .flush(Timeout::After(self.watermark_timeout))
-            .map_err(|e| format!("flush: {e}"))?;
+            .map_err(|e| format!("flush: {}", self.explain(&e)))?;
         self.log_batches().await;
         Ok(())
     }
@@ -551,7 +666,7 @@ mod tests {
 
     #[test]
     fn restore_produces_idempotently_with_retries_and_batching() {
-        let native = super::restore_producer_config("localhost:9092", 1_000_012)
+        let native = super::restore_producer_config(&"localhost:9092".into(), 1_000_012)
             .create_native_config()
             .expect("native config");
         let get = |k: &str| native.get(k).unwrap();
@@ -574,7 +689,7 @@ mod tests {
             (1_048_576, "1048576", "1114112"),
             (10_485_760, "10485760", "10551296"),
         ] {
-            let cfg = super::restore_producer_config("localhost:9092", limit);
+            let cfg = super::restore_producer_config(&"localhost:9092".into(), limit);
             let native = cfg.create_native_config().expect("native config");
             assert_eq!(native.get("batch.size").unwrap(), batch, "{limit}");
             assert_eq!(native.get("message.max.bytes").unwrap(), request, "{limit}");

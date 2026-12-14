@@ -99,7 +99,7 @@ async fn tee_with_cache_v1_serves_latest_per_key_across_both_destinations() {
     let bootstrap_hwm = {
         let bootstrap = source.clone();
         tokio::task::spawn_blocking(move || {
-            mirror_kafka::fetch_high_watermark(&bootstrap, TOPIC, 0, Duration::from_secs(5))
+            mirror_kafka::fetch_high_watermark(&bootstrap.into(), TOPIC, 0, Duration::from_secs(5))
         })
         .await
         .unwrap()

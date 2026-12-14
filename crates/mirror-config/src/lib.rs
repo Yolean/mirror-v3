@@ -64,6 +64,9 @@ pub struct KafkaDestination {
     pub name: Option<String>,
     /// `bootstrap.servers` for the destination cluster.
     pub bootstrap_servers: String,
+    /// How the producer authenticates and encrypts. Omitted: `PLAINTEXT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<KafkaSecurity>,
     /// Destination topic name. Defaults to the enclosing mirror's
     /// `topic` (i.e. same-name mirroring to a different broker).
     /// Override when the destination topic is named differently from
@@ -378,12 +381,13 @@ impl Mirror {
     }
 
     /// The consumer group this mirror commits its progress to:
-    /// `source.group-id`, or `mirror-v3-<name>`.
+    /// `source.group-id`, or `mirror-v3-<name>` when it is absent or
+    /// empty (an env variable interpolated to nothing leaves it empty).
     pub fn effective_group_id(&self) -> String {
-        self.source
-            .group_id
-            .clone()
-            .unwrap_or_else(|| format!("mirror-v3-{}", self.name))
+        match self.source.group_id.as_deref() {
+            Some(g) if !g.is_empty() => g.to_string(),
+            _ => format!("mirror-v3-{}", self.name),
+        }
     }
 }
 
@@ -684,13 +688,267 @@ impl HttpAccess {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct KafkaSource {
     pub bootstrap_servers: String,
+    /// How the consumer authenticates and encrypts. Omitted: `PLAINTEXT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<KafkaSecurity>,
+    /// librdkafka's `client.rack`: the zone the consumer runs in, so a
+    /// broker with a rack-aware replica selector (KIP-392) lets it fetch
+    /// from an in-sync replica in the same zone. Empty or omitted: not
+    /// sent, and the consumer fetches from the leader. Meant for env
+    /// interpolation from the pod's zone, `client-rack: ${POD_ZONE:-}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_rack: Option<String>,
     /// The consumer group the mirror commits its progress to (default
     /// `mirror-v3-<mirror name>`): consumer-group lag for monitoring,
     /// and for a notify mirror the point re-delivery resumes from after
-    /// a restart. Destination positions never come from it. Two mirrors
-    /// may not commit one group for the same topic and partition.
+    /// a restart. Destination positions never come from it. An empty value
+    /// is the default. Two mirrors may not commit one group for the same
+    /// topic and partition.
+    /// Required when `security.protocol` is `SASL_*`: a credential is
+    /// granted groups by name or prefix, which the default is in none of.
     #[serde(default)]
     pub group_id: Option<String>,
+}
+
+/// Authentication and encryption of a Kafka client, as librdkafka's
+/// `security.protocol`, `sasl.*` and `ssl.ca.pem`. Secrets are named by
+/// the environment variables that hold them, as S3 credentials are, so
+/// the config holds no secret and a PEM or password needs no YAML
+/// quoting. The values of a client Secret map onto it without code:
+///
+/// ```yaml
+/// security:
+///   protocol: ${KAFKA_SECURITY_PROTOCOL}   # PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL
+///   sasl:
+///     mechanism: SCRAM-SHA-512
+///     username-env: KAFKA_USERNAME
+///     password-env: KAFKA_PASSWORD
+///   ca-pem-env: KAFKA_CA_PEM              # may be unset: then the system's CAs
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct KafkaSecurity {
+    /// librdkafka's `security.protocol`.
+    pub protocol: SecurityProtocol,
+    /// Required with `SASL_PLAINTEXT` and `SASL_SSL`, refused with the
+    /// others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sasl: Option<KafkaSasl>,
+    /// Name of the environment variable holding the PEM certificates the
+    /// client trusts for the brokers' TLS certificates (`ssl.ca.pem`).
+    /// Unset or empty: the system's CA certificates. Used with `SSL` and
+    /// `SASL_SSL` only, so one config serves a cluster with TLS and one
+    /// without, where the variable comes from an optional Secret key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem_env: Option<String>,
+}
+
+/// librdkafka's `security.protocol` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum SecurityProtocol {
+    #[serde(rename = "PLAINTEXT")]
+    Plaintext,
+    #[serde(rename = "SSL")]
+    Ssl,
+    #[serde(rename = "SASL_PLAINTEXT")]
+    SaslPlaintext,
+    #[serde(rename = "SASL_SSL")]
+    SaslSsl,
+}
+
+impl std::str::FromStr for SecurityProtocol {
+    type Err = String;
+
+    /// The names `security.protocol` takes in YAML, for CLI flags.
+    fn from_str(s: &str) -> Result<Self, String> {
+        [
+            SecurityProtocol::Plaintext,
+            SecurityProtocol::Ssl,
+            SecurityProtocol::SaslPlaintext,
+            SecurityProtocol::SaslSsl,
+        ]
+        .into_iter()
+        .find(|p| p.as_str() == s)
+        .ok_or_else(|| format!("{s:?} is not one of PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL"))
+    }
+}
+
+impl SecurityProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SecurityProtocol::Plaintext => "PLAINTEXT",
+            SecurityProtocol::Ssl => "SSL",
+            SecurityProtocol::SaslPlaintext => "SASL_PLAINTEXT",
+            SecurityProtocol::SaslSsl => "SASL_SSL",
+        }
+    }
+
+    /// Whether the client authenticates with SASL.
+    pub fn sasl(self) -> bool {
+        matches!(
+            self,
+            SecurityProtocol::SaslPlaintext | SecurityProtocol::SaslSsl
+        )
+    }
+
+    fn tls(self) -> bool {
+        matches!(self, SecurityProtocol::Ssl | SecurityProtocol::SaslSsl)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct KafkaSasl {
+    /// librdkafka's `sasl.mechanism`. Defaults to `SCRAM-SHA-512`.
+    #[serde(default)]
+    pub mechanism: SaslMechanism,
+    /// Name of the environment variable holding the user name.
+    pub username_env: String,
+    /// Name of the environment variable holding the password.
+    pub password_env: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub enum SaslMechanism {
+    #[default]
+    #[serde(rename = "SCRAM-SHA-512")]
+    ScramSha512,
+    #[serde(rename = "SCRAM-SHA-256")]
+    ScramSha256,
+    #[serde(rename = "PLAIN")]
+    Plain,
+}
+
+impl std::str::FromStr for SaslMechanism {
+    type Err = String;
+
+    /// The names `security.sasl.mechanism` takes in YAML, for CLI flags.
+    fn from_str(s: &str) -> Result<Self, String> {
+        [
+            SaslMechanism::ScramSha512,
+            SaslMechanism::ScramSha256,
+            SaslMechanism::Plain,
+        ]
+        .into_iter()
+        .find(|m| m.as_str() == s)
+        .ok_or_else(|| format!("{s:?} is not one of SCRAM-SHA-512, SCRAM-SHA-256, PLAIN"))
+    }
+}
+
+impl SaslMechanism {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SaslMechanism::ScramSha512 => "SCRAM-SHA-512",
+            SaslMechanism::ScramSha256 => "SCRAM-SHA-256",
+            SaslMechanism::Plain => "PLAIN",
+        }
+    }
+}
+
+/// A variable that [`KafkaSecurity`] names but the environment does
+/// not hold. The message names the variable, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("environment variable {name} ({field}) is not set or empty")]
+pub struct MissingEnv {
+    pub name: String,
+    pub field: &'static str,
+}
+
+impl KafkaSecurity {
+    /// The librdkafka properties for this block, with the secrets read
+    /// from `env`.
+    pub fn client_properties(
+        &self,
+        env: &dyn envsubst::Env,
+    ) -> Result<Vec<(String, String)>, MissingEnv> {
+        let required = |name: &str, field: &'static str| {
+            env.lookup(name)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| MissingEnv {
+                    name: name.to_string(),
+                    field,
+                })
+        };
+        let mut props = vec![(
+            "security.protocol".to_string(),
+            self.protocol.as_str().to_string(),
+        )];
+        if let Some(sasl) = &self.sasl {
+            props.push((
+                "sasl.mechanism".to_string(),
+                sasl.mechanism.as_str().to_string(),
+            ));
+            props.push((
+                "sasl.username".to_string(),
+                required(&sasl.username_env, "sasl.username-env")?,
+            ));
+            props.push((
+                "sasl.password".to_string(),
+                required(&sasl.password_env, "sasl.password-env")?,
+            ));
+        }
+        if self.protocol.tls() {
+            if let Some(pem) = self
+                .ca_pem_env
+                .as_deref()
+                .and_then(|name| env.lookup(name))
+                .filter(|v| !v.trim().is_empty())
+            {
+                props.push(("ssl.ca.pem".to_string(), pem));
+            }
+        }
+        Ok(props)
+    }
+
+    /// The rules a config's `security` block is held to; `at` names the
+    /// block in the error.
+    pub fn validate(&self, at: &str) -> Result<(), LoadError> {
+        match (self.protocol.sasl(), self.sasl.is_some()) {
+            (true, false) => Err(LoadError::Validation(format!(
+                "{at}: security.protocol {} needs `security.sasl`",
+                self.protocol.as_str()
+            ))),
+            (false, true) => Err(LoadError::Validation(format!(
+                "{at}: security.sasl is set, but security.protocol {} does not authenticate \
+                 with SASL; use SASL_PLAINTEXT or SASL_SSL",
+                self.protocol.as_str()
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl KafkaSource {
+    /// The librdkafka properties of every client of the source, beyond
+    /// `bootstrap.servers`: [`KafkaSecurity::client_properties`] and
+    /// `client.rack`.
+    pub fn client_properties(
+        &self,
+        env: &dyn envsubst::Env,
+    ) -> Result<Vec<(String, String)>, MissingEnv> {
+        let mut props = match &self.security {
+            Some(s) => s.client_properties(env)?,
+            None => Vec::new(),
+        };
+        if let Some(rack) = self.client_rack.as_deref().filter(|r| !r.is_empty()) {
+            props.push(("client.rack".to_string(), rack.to_string()));
+        }
+        Ok(props)
+    }
+}
+
+impl KafkaDestination {
+    /// The librdkafka properties of the destination's clients, beyond
+    /// `bootstrap.servers`: [`KafkaSecurity::client_properties`].
+    pub fn client_properties(
+        &self,
+        env: &dyn envsubst::Env,
+    ) -> Result<Vec<(String, String)>, MissingEnv> {
+        match &self.security {
+            Some(s) => s.client_properties(env),
+            None => Ok(Vec::new()),
+        }
+    }
 }
 
 /// Schema for a record column (`key` or `value`). `type` is the only
@@ -1084,6 +1342,37 @@ fn validate(cfg: &Config) -> Result<(), LoadError> {
 const RESERVED_MIRROR_NAMES_AT_CACHE_V1: &[&str] = &["raw", "offset", "keys", "values"];
 
 fn validate_mirror(m: &Mirror) -> Result<(), LoadError> {
+    if let Some(security) = &m.source.security {
+        security.validate(&format!("mirror {:?} source", m.name))?;
+        // An authenticated credential is granted consumer groups by name
+        // or prefix, which the default group (named after the mirror)
+        // is in no grant's: the mirror would be denied, at every start
+        // and every commit.
+        if security.protocol.sasl() && m.source.group_id.as_deref().is_none_or(str::is_empty) {
+            return Err(LoadError::Validation(format!(
+                "mirror {:?} source: security.protocol {} authenticates the mirror, and its \
+                 credential is granted consumer groups by name or prefix; set \
+                 `source.group-id` to a group it is granted (the default, {:?}, is not \
+                 chosen for any grant)",
+                m.name,
+                security.protocol.as_str(),
+                m.effective_group_id()
+            )));
+        }
+    }
+    for d in &m.destinations {
+        if let Destination::Kafka(KafkaDestination {
+            security: Some(security),
+            ..
+        }) = d
+        {
+            security.validate(&format!(
+                "mirror {:?} destination {:?}",
+                m.name,
+                d.effective_name(&m.name)
+            ))?;
+        }
+    }
     // Destinations-empty is allowed ONLY when notify is set with at
     // least one target (the "notify-only mirror" shape - see
     // WEBHOOKS.md). Other rules in this function are then either

@@ -118,6 +118,8 @@ mirror-v3 restore --config mirror-v3.yaml --mirror operations-backup --offsets p
 | `--bootstrap-servers`, `--topic` | The target: partition `partition` (the mirror's) of an existing, empty topic (with `--follow`, empty or followed before). |
 | `--follow` | Keep the target restored as the backup grows, until SIGTERM or SIGINT: see [Continuous restore](#continuous-restore). |
 | `--poll-interval-ms` | With `--follow`: how often to list the backup once every object is restored, default 5000, at least 100. |
+| `--security-protocol`, `--sasl-mechanism`, `--sasl-username-env`, `--sasl-password-env`, `--ca-pem-env` | The target's `security`, with the config's names and rules (see [Configuration](#configuration)): `security.protocol`, `security.sasl.mechanism`, `username-env`, `password-env` and `ca-pem-env`. The credential is named by the variables that hold it, so no flag carries a secret. Omitted: `PLAINTEXT`. |
+| `--group-id` | With `--follow`: the consumer group named when the target's last record is read to resume; never joined or committed. Required with a `SASL_*` protocol, as a group the credential is granted. |
 
 Every run first lists the backup and validates the chain of object names (sorted, no gap, no overlap, starting at the floor or `--chain-start`, every key id it names present in `keys-dir`), then reads every object and checks it against its name (records in increasing offset order inside `<from>-<to>`, the last at `to`) and the mirror's topic and partition. It prints the summary to stdout:
 
@@ -152,12 +154,13 @@ Restore does not create the target topic (its partitions, `cleanup.policy` and r
 
 - **Resume**: a target that is not empty holds the backup's first records, in both offset modes (with `renumber`, the n-th record of the chain is at offset n), so a follower continues at its high watermark without any state of its own. Before it does, it reads the target's last record and requires it to be the backup's record at that position (key, value, headers, and the timestamp unless the target stamps LogAppendTime). Only that record is compared: this refuses a topic that holds another topic's records, not one whose earlier records were changed. A target whose last record retention or compaction has removed cannot be checked and is refused: give a followed topic a retention that keeps its records (see the timestamps above). With `renumber`, finding the position reads the objects before it once at start. A one-shot restore and a follower can therefore hand over: follow a topic that a one-shot restore filled, with the same `--offsets`.
 - **Trimmed backups**: a follower starts at the backup's floor, like the one-shot restore, but a follower opened again after `trim` has moved the floor cannot resume: with `renumber` the target's positions count from the chain's old start, and `preserve` needs a chain that starts at 0. Follow a backup with a `retention` only into a target that is restored again after a trim, or not at all.
-- **Checks**: every object is read and checked as in the verify pass before its records are produced, and new objects must continue the chain. A filesystem backup directory that does not exist is refused, as by the one-shot restore (the mirror creates it when it opens); a directory or S3 prefix that exists and holds no objects yet is waited for, and every listing logs that it is empty and for how long, so a wrong prefix shows in the logs. There is no verify pass of the whole backup up front, so with `preserve` a hole stops the follower when it is reached, with the records before it restored; `--verify-only` checks a backup before following it. A gap, a hole, a target past the backup's end or another topic's records end the follower (exit 1). An unreachable store or broker does not: the follower is opened again in the process after a backoff from 1 s doubling to 60 s, as `run` opens a mirror again, and resumes at the target's high watermark.
+- **Checks**: every object is read and checked as in the verify pass before its records are produced, and new objects must continue the chain. A filesystem backup directory that does not exist is refused, as by the one-shot restore (the mirror creates it when it opens); a directory or S3 prefix that exists and holds no objects yet is waited for, and every listing logs that it is empty and for how long, so a wrong prefix shows in the logs. There is no verify pass of the whole backup up front, so with `preserve` a hole stops the follower when it is reached, with the records before it restored; `--verify-only` checks a backup before following it. A gap, a hole, a target past the backup's end or another topic's records end the follower (exit 1). A broker's refusal (a wrong password, a missing ACL on the topic or the `--group-id` group) ends it too, with an error that names what was denied. An unreachable store or broker does not: the follower is opened again in the process after a backoff from 1 s doubling to 60 s, as `run` opens a mirror again, and resumes at the target's high watermark.
 
 What disaster recovery needs besides the bucket:
 
 - An S3 identity that may list **and get** objects under the prefix, in the variables `credentials.read` names. A least-privilege `read` identity that only lists (the mirror needs no more in append mode) cannot restore. Restore opens the store read-only: the `write` identity's variables need not be set.
 - Every Parquet key the objects name (`.k-<key id>.parquet`), in `keys-dir`. A key kept only on the lost machine makes its objects unreadable: keep the keys where the bucket's backups can be restored without that machine.
+- On a cluster that authorizes requests by ACL, a target credential with Write, Describe and DescribeConfigs (restore reads `max.message.bytes`) on the target topic. `--follow` also reads the target's last record when it resumes, so it needs Read on the topic and on its `--group-id` too.
 
 ## Retention
 
@@ -293,6 +296,41 @@ PRAGMA add_parquet_key('k1', '<base64 of the key>');
 SELECT * FROM read_parquet('s3://bucket/userstate/0/*.k-k1.parquet', encryption_config = {footer_key: 'k1'});
 ```
 
+A Kafka source or destination without `security` connects with `PLAINTEXT`. On a cluster where clients authenticate with SASL (SCRAM) and connect over TLS, `security` sets librdkafka's `security.protocol`, `sasl.*` and `ssl.ca.pem`. As with S3 keys, the secrets are named by the environment variables that hold them, so the config holds none and needs no quoting for them; the protocol is a plain value, normally interpolated:
+
+```yaml
+    source:
+      bootstrap-servers: ${KAFKA_BOOTSTRAP}
+      group-id: site-a.mirror-v3-ops   # within the credential's group grants
+      client-rack: ${POD_ZONE:-}
+      security:
+        protocol: ${KAFKA_SECURITY_PROTOCOL}   # SASL_SSL or SASL_PLAINTEXT, as `sasl` is set
+        sasl:
+          mechanism: SCRAM-SHA-512             # the default; or SCRAM-SHA-256, PLAIN
+          username-env: SOURCE_USERNAME
+          password-env: SOURCE_PASSWORD
+        ca-pem-env: KAFKA_CA_PEM
+```
+
+| Key | |
+|---|---|
+| `security.protocol` | Required in `security`. `SASL_PLAINTEXT` and `SASL_SSL` require `sasl`; `PLAINTEXT` and `SSL` refuse it. |
+| `security.sasl.mechanism` | `SCRAM-SHA-512` (default), `SCRAM-SHA-256` or `PLAIN`. |
+| `security.sasl.username-env`, `password-env` | Variables holding the credential. Unset or empty is a startup error naming the variable. |
+| `security.ca-pem-env` | Variable holding the PEM certificates to trust for the brokers' certificates. Used with `SSL` and `SASL_SSL` only; unset or empty means the system's CA certificates. So a config serves a cluster with TLS and one without, where the variable comes from an optional Secret key. |
+| `source.group-id` | Required with a `SASL_*` source: the default, `mirror-v3-<mirror name>`, is refused at validation, and so is an empty value (which is the default: an env variable interpolated to nothing). An authenticated credential is granted consumer groups by name or prefix, and the default is chosen for no grant, so the mirror would be denied at every start and commit. |
+| `source.client-rack` | librdkafka's `client.rack`, for a broker with a rack-aware replica selector (KIP-392) to let the consumer fetch from a replica in its zone. Empty or omitted: not sent. Sources only: a producer always writes to the leader. |
+
+Each source and destination has its own `security`, so a mirror may read with one credential and write with another, on one cluster or two. Every client of a source (the consumer and its watermark and committed-offset queries) gets the source's settings, and every client of a Kafka destination the destination's. The source's `group-id` defaults to `mirror-v3-<mirror name>`, except with SASL, where it must be set, within the credential's group grants. On a cluster that authorizes requests by ACL, a source credential needs Read and Describe on the source topic and Read on that group, and a destination credential Write and Describe on the destination topic; the watermark queries use no group. [`examples/kafka-sasl-ssl.yaml`](examples/kafka-sasl-ssl.yaml) maps a client Secret per topic (`bootstrap`, `securityProtocol`, `mechanism`, `username`, `password`, optional `ca.crt`) through env. `restore`'s target has its own security flags (see [Restore](#restore)), since it is usually another cluster than the mirror's, or a credential of its own.
+
+**A refusal by the broker ends the process.** A wrong password, or a missing ACL on a topic, a consumer group, the cluster or a transactional id, lasts until someone changes the credential or the ACLs, so `run` and `restore --follow` do not retry it: the process exits non-zero with an error that names what was denied and where, for example
+
+```
+source denied: topic site-a.ops on kafka:9095 (user site-a.ops-reader): Message consumption error: TopicAuthorizationFailed (Broker: Topic authorization failed); the credential needs ACLs on the topic (DESCRIBE and READ to read it, DESCRIBE and WRITE to write it)
+```
+
+with the mirror's name before it (`mirror ops`). `source denied` and `destination denied` say which side, a group names `source.group-id` (`--group-id` for restore), and a wrong password says `SASL authentication` with the user and the mechanism, never the password. The refusals are librdkafka's `TopicAuthorizationFailed`, `GroupAuthorizationFailed`, `ClusterAuthorizationFailed`, `TransactionalIdAuthorizationFailed`, `SaslAuthenticationFailed` and `Authentication`, however they arrive: as the error of a call, as a consumer's per-partition or group event, as a delivery report, or as an error callback only (a login that fails makes the calls time out, and the callback says why). A group the credential may not read is found when the broker refuses the lookup of the group's coordinator, within about a second, not when a request times out. The periodic commit of a source's offsets is best-effort and does not end the process: a group whose READ is taken away while the mirror runs is logged by librdkafka (`COMMITFAIL`) at every commit, and found when the mirror is next started. Everything else (a broker down, a timeout, a leader change, a certificate that does not verify) is transport and keeps its behaviour: a mirror without cache or notify is opened again in the process after a backoff, any other ends the process, and the orchestrator restarts it.
+
 More examples: [`examples/`](examples/).
 
 The full schema is committed at [`schemas/mirror-v3.config.schema.json`](schemas/mirror-v3.config.schema.json). Editors with a YAML language server (VS Code's `redhat.vscode-yaml`, Neovim, etc.) pick up the `# yaml-language-server: $schema=…` comment and provide completion + validation as you type.
@@ -336,6 +374,8 @@ sudo apt-get install -y cmake make g++ pkg-config \
   libcurl4-openssl-dev libssl-dev libsasl2-dev libzstd-dev liblz4-dev zlib1g-dev
 ```
 
+librdkafka is built with OpenSSL (rdkafka's `ssl` feature) for TLS and SCRAM, linked dynamically against the system's libssl (`libssl-dev` to build, `libssl3` at runtime, which `distroless/cc-debian12` has).
+
 A container image is built via the multi-stage [`Dockerfile`](Dockerfile) (builder = `rust:1-bookworm`, runtime = `gcr.io/distroless/cc-debian12`):
 
 ```sh
@@ -349,7 +389,7 @@ docker run --rm -v "$PWD/examples:/cfg" mirror-v3:dev validate --config /cfg/kaf
     1. **Destination races.** Two writers will race on destination naming and trip the corrupt-chain detector on the next restart.
     2. **Source-side coordination.** mirror-v3 uses `assign()` instead of `subscribe()` for its Kafka consumer, so there is no consumer-group coordinator deciding which pod owns the partition. Two pods up at once would both consume the same partition and race the consumer-offset commit log.
 - **VersityGW specifically:** its POSIX backend honors `If-None-Match: *` when it stores metadata (in xattrs, its default, or in a `--sidecar` directory), and silently overwrites when run with `--nometa` (v1.6.0, measured; the e2e suite's spike records the answer). With `--nometa` the deployment guarantee is the *only* atomicity layer for the cross-process race. AWS S3 honors `If-None-Match: *` and gives API-level atomicity on top of the deployment guarantee.
-- **An unrecoverable error ends the process.** Restart correctness is the recovery mechanism: the orchestrator restarts the process and every position comes from the destination again. The one exception is a destination-only mirror whose source or destination could not be reached: it is reopened in the process after a backoff, which re-derives its position from the destination the same way.
+- **An unrecoverable error ends the process.** Restart correctness is the recovery mechanism: the orchestrator restarts the process and every position comes from the destination again. The one exception is a destination-only mirror whose source or destination could not be reached: it is reopened in the process after a backoff, which re-derives its position from the destination the same way. A broker that refuses the credential is not "could not be reached": it ends the process, as `security` in the Configuration section describes.
 - **For blob destinations, a `(from, to)` filename/key is the durable "offset"** — atomic rename (FS) or single-shot `PutObject` (S3) makes it visible. The destination listing is the source of truth on startup. The chain starts at 0, or at its floor when `trim` has expired its head (see [Retention](#retention)).
 - **Offset holes.** Kafka leaves holes in a partition's offsets where compaction removed records and at transaction markers. A blob object covers consumer positions: `from` is the previous object's `to` + 1 and `to` is the last record it holds, so the chain of names stays contiguous across holes and each record carries its true offset. A Kafka destination cannot reproduce a hole (its next offset is always its high watermark), so a hole in its source ends the mirror with an error saying so: mirror such topics to blobs. A position the broker no longer has (retention deleted records the mirror never read) is an error, never a jump to the earliest offset.
 

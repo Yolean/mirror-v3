@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mirror_core::CacheState;
-use mirror_kafka::{KafkaCommitHandle, WatermarkClient};
+use mirror_kafka::{KafkaCommitHandle, KafkaConnection, WatermarkClient};
 use tokio::sync::watch;
 
 /// How long one high-watermark query may wait for the broker.
@@ -30,7 +30,7 @@ const HWM_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct PollSpec {
     pub mirror_name: String,
-    pub bootstrap_servers: String,
+    pub connection: KafkaConnection,
     pub topic: String,
     pub partition: i32,
     pub commit_handle: KafkaCommitHandle,
@@ -54,7 +54,7 @@ pub fn spawn_readiness_poller(
             return;
         }
         let mut hwm = HwmProbe::new(
-            spec.bootstrap_servers.clone(),
+            spec.connection.clone(),
             spec.topic.clone(),
             spec.partition,
             HWM_TIMEOUT,
@@ -153,7 +153,7 @@ enum HwmError {
 /// client: librdkafka reconnects by itself, and a new client per failure
 /// would bring back the per-client heap growth while the broker is away.
 struct HwmProbe {
-    bootstrap: String,
+    connection: KafkaConnection,
     topic: String,
     partition: i32,
     timeout: Duration,
@@ -162,9 +162,9 @@ struct HwmProbe {
 }
 
 impl HwmProbe {
-    fn new(bootstrap: String, topic: String, partition: i32, timeout: Duration) -> Self {
+    fn new(connection: KafkaConnection, topic: String, partition: i32, timeout: Duration) -> Self {
         Self {
-            bootstrap,
+            connection,
             topic,
             partition,
             timeout,
@@ -178,7 +178,7 @@ impl HwmProbe {
             Some(client) => Arc::clone(client),
             None => {
                 let client =
-                    Arc::new(WatermarkClient::new(&self.bootstrap).map_err(HwmError::Kafka)?);
+                    Arc::new(WatermarkClient::new(&self.connection).map_err(HwmError::Kafka)?);
                 self.clients_created += 1;
                 self.client = Some(Arc::clone(&client));
                 client
@@ -204,7 +204,7 @@ mod tests {
     async fn the_probe_keeps_one_client_across_failed_queries() {
         // Port 1 on loopback refuses connections.
         let mut probe = HwmProbe::new(
-            "127.0.0.1:1".to_string(),
+            "127.0.0.1:1".into(),
             "t".to_string(),
             0,
             Duration::from_millis(50),

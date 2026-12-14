@@ -121,7 +121,7 @@ async fn compare_kkv_and_mirror_v3_cache_v1() {
     let bootstrap_hwm = {
         let bs = host_bootstrap.clone();
         tokio::task::spawn_blocking(move || {
-            mirror_kafka::fetch_high_watermark(&bs, TOPIC, 0, Duration::from_secs(5))
+            mirror_kafka::fetch_high_watermark(&bs.into(), TOPIC, 0, Duration::from_secs(5))
         })
         .await
         .unwrap()

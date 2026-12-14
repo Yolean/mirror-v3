@@ -35,12 +35,13 @@ fn main() {
             mock.bootstrap_servers()
         }
     };
+    let conn = mirror_kafka::KafkaConnection::new(bootstrap);
     let timeout = Duration::from_secs(5);
     let reused =
-        (mode == "reuse").then(|| mirror_kafka::WatermarkClient::new(&bootstrap).expect("client"));
+        (mode == "reuse").then(|| mirror_kafka::WatermarkClient::new(&conn).expect("client"));
     let query = || match &reused {
         Some(client) => client.high_watermark("t", 0, timeout),
-        None => mirror_kafka::fetch_high_watermark(&bootstrap, "t", 0, timeout),
+        None => mirror_kafka::fetch_high_watermark(&conn, "t", 0, timeout),
     };
     // Warm up: the first queries connect and fill allocator caches.
     for _ in 0..100 {

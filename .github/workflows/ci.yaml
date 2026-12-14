@@ -24,7 +24,8 @@ env:
   # librdkafka 2.12.1 (via rdkafka-sys 4.10) unconditionally compiles
   # in libcurl (OIDC) regardless of the `-DWITH_CURL=0` cmake flag,
   # and wants libssl / libsasl2 / libzstd / liblz4 for the rest of
-  # its features. We install them in every job that builds the
+  # its features. libssl is also linked: rdkafka's `ssl` feature (TLS,
+  # SASL SCRAM). We install them in every job that builds the
   # workspace.
   LIBRDKAFKA_BUILD_DEPS: cmake g++ make pkg-config libcurl4-openssl-dev libssl-dev libsasl2-dev libzstd-dev liblz4-dev
 
@@ -71,6 +72,7 @@ jobs:
         docker pull docker.io/redpandadata/redpanda:v26.1.12 &
         docker pull docker.io/versity/versitygw:v1.6.0 &
         docker pull ghcr.io/shopify/toxiproxy:2.12.0 &
+        docker pull docker.io/apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f &
         wait
     - name: cargo test mirror-e2e
       # --no-fail-fast: every test binary runs; without it cargo stops

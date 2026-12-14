@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use mirror_config::{Destination, HttpAccess, Mirror};
+use mirror_config::{Destination, HttpAccess, KafkaDestination, Mirror};
 
 mod ack_tracker;
 mod knobs;
@@ -19,7 +19,7 @@ use mirror_core::{
     run_mirror_with_notifier, MetricLabels, NoOpNotifier, Record, Sink, SinkError, MIRROR_LABELS,
 };
 use mirror_fs::{FilesystemSink, FilesystemSinkConfig};
-use mirror_kafka::{KafkaSink, KafkaSinkConfig, KafkaSource, KafkaSourceConfig};
+use mirror_kafka::{KafkaConnection, KafkaSink, KafkaSinkConfig, KafkaSource, KafkaSourceConfig};
 use mirror_s3::{S3Sink, S3SinkConfig};
 use readiness_poller::{spawn_readiness_poller, PollSpec};
 use tracing::Instrument;
@@ -114,6 +114,13 @@ enum Cmd {
         /// destination's per-record gate, until SIGTERM or SIGINT.
         #[arg(long, requires = "topic")]
         follow: bool,
+        #[command(flatten)]
+        security: restore::TargetSecurityArgs,
+        /// With --follow: the consumer group named when the target's last
+        /// record is read to resume; never joined or committed. With
+        /// SASL, a group the credential is granted, and required.
+        #[arg(long, requires = "follow")]
+        group_id: Option<String>,
         /// With --follow: how often to list the backup once every
         /// object is restored, at least 100.
         #[arg(
@@ -207,14 +214,23 @@ fn main() -> ExitCode {
             bootstrap_servers,
             topic,
             follow,
+            security,
+            group_id,
             poll_interval_ms,
         } => {
             let target = match (verify_only, bootstrap_servers, topic) {
                 (true, None, None) => None,
-                (false, Some(bootstrap_servers), Some(topic)) => Some(restore::Target {
-                    bootstrap_servers,
-                    topic,
-                }),
+                (false, Some(bootstrap_servers), Some(topic)) => {
+                    let target =
+                        restore_target(bootstrap_servers, topic, &security, follow, group_id);
+                    match target {
+                        Ok(t) => Some(t),
+                        Err(err) => {
+                            eprintln!("error: {err:#}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
                 _ => unreachable!(
                     "clap requires --bootstrap-servers and --topic unless --verify-only, \
                      which conflicts with both"
@@ -546,23 +562,27 @@ async fn compute_status_row(mirror: &Mirror, destination: &Destination) -> Statu
         bucket_default_retention: None,
         error: None,
     };
-    let bootstrap = mirror.source.bootstrap_servers.clone();
-    let topic = mirror.topic.clone();
-    let partition = mirror.partition as i32;
-    let source_result = tokio::task::spawn_blocking(move || {
-        mirror_kafka::fetch_high_watermark(
-            &bootstrap,
-            &topic,
-            partition,
-            std::time::Duration::from_secs(5),
-        )
-    })
-    .await;
     let mut errors = Vec::new();
-    match source_result {
-        Ok(Ok(high)) => row.source_high = Some(high),
-        Ok(Err(e)) => errors.push(format!("source watermark: {e}")),
-        Err(e) => errors.push(format!("source watermark task: {e}")),
+    match source_connection(mirror) {
+        Ok(conn) => {
+            let topic = mirror.topic.clone();
+            let partition = mirror.partition as i32;
+            let source_result = tokio::task::spawn_blocking(move || {
+                mirror_kafka::fetch_high_watermark(
+                    &conn,
+                    &topic,
+                    partition,
+                    std::time::Duration::from_secs(5),
+                )
+            })
+            .await;
+            match source_result {
+                Ok(Ok(high)) => row.source_high = Some(high),
+                Ok(Err(e)) => errors.push(format!("source watermark: {e}")),
+                Err(e) => errors.push(format!("source watermark task: {e}")),
+            }
+        }
+        Err(e) => errors.push(format!("{e:#}")),
     }
     // The destination is read whatever the source says: its floor is
     // worth seeing when the broker is out of reach.
@@ -578,7 +598,7 @@ async fn compute_status_row(mirror: &Mirror, destination: &Destination) -> Statu
                 row.below_floor_objects = Some(state.below_floor);
             }
         }
-        Err(e) => errors.push(format!("destination: {e}")),
+        Err(e) => errors.push(format!("destination: {e:#}")),
     }
     if let Destination::S3(s3) = destination {
         if let Some(days) = s3.retention.as_ref().and_then(|r| r.lock_days) {
@@ -627,8 +647,11 @@ async fn query_destination(mirror: &Mirror, destination: &Destination) -> Result
     match destination {
         Destination::Kafka(k) => {
             let topic = k.topic.clone().unwrap_or_else(|| mirror.topic.clone());
-            let cfg =
-                KafkaSinkConfig::new(k.bootstrap_servers.clone(), topic, mirror.partition as i32);
+            let cfg = KafkaSinkConfig::new(
+                destination_connection(mirror, destination, k)?,
+                topic,
+                mirror.partition as i32,
+            );
             let mut sink = KafkaSink::open(cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
             sink.next_expected_offset()
                 .await
@@ -922,7 +945,10 @@ fn restarts_in_process(mirror: &Mirror) -> bool {
 /// object, a corrupt chain), a lost source position, or data or
 /// configuration that cannot work, repeats on every attempt; it ends the
 /// process so that it shows as a crash loop, as it does for a cache or
-/// notify mirror.
+/// notify mirror. So does a Kafka broker's refusal (`SourceError::Denied`,
+/// `SinkError::Denied`, `mirror_kafka::KafkaError::Denied`: a missing
+/// ACL, a wrong password): it lasts until someone changes the credential
+/// or the ACLs, and retrying it in the process would look like a hang.
 fn is_transient(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
         if let Some(e) = cause.downcast_ref::<mirror_core::MirrorError>() {
@@ -1022,17 +1048,88 @@ fn mirror_cache_binding(
     })
 }
 
+/// `restore`'s target from its flags. With SASL, `--follow` needs
+/// `--group-id`, as a source needs `group-id`: the default group is in no
+/// credential's grants.
+fn restore_target(
+    bootstrap_servers: String,
+    topic: String,
+    security: &restore::TargetSecurityArgs,
+    follow: bool,
+    group_id: Option<String>,
+) -> Result<restore::Target> {
+    let sasl = security.protocol.is_some_and(|p| p.sasl());
+    let group_id = group_id.filter(|g| !g.is_empty());
+    if sasl && follow && group_id.is_none() {
+        anyhow::bail!(
+            "--follow with --security-protocol {} needs --group-id, a group the credential \
+             is granted: the target's last record is read under it to resume",
+            security.protocol.map(|p| p.as_str()).unwrap_or_default()
+        );
+    }
+    Ok(restore::Target {
+        connection: restore::target_connection(
+            bootstrap_servers,
+            security,
+            &mirror_config::envsubst::OsEnv,
+        )?,
+        topic,
+        group_id: group_id.unwrap_or_else(|| restore::DEFAULT_READ_GROUP.to_string()),
+    })
+}
+
+/// The connection of every client of a mirror's source: bootstrap,
+/// `security` with its secrets from the environment, and `client-rack`.
+fn source_connection(mirror: &Mirror) -> Result<KafkaConnection> {
+    let props = mirror
+        .source
+        .client_properties(&mirror_config::envsubst::OsEnv)
+        .with_context(|| format!("mirror {}: source security", mirror.name))?;
+    Ok(KafkaConnection::new(mirror.source.bootstrap_servers.clone()).with_properties(props))
+}
+
+/// The connection of a Kafka destination's clients: bootstrap and
+/// `security` with its secrets from the environment.
+fn destination_connection(
+    mirror: &Mirror,
+    dest: &Destination,
+    k: &KafkaDestination,
+) -> Result<KafkaConnection> {
+    let props = k
+        .client_properties(&mirror_config::envsubst::OsEnv)
+        .with_context(|| {
+            format!(
+                "mirror {} destination {}: security",
+                mirror.name,
+                dest.effective_name(&mirror.name)
+            )
+        })?;
+    Ok(KafkaConnection::new(k.bootstrap_servers.clone()).with_properties(props))
+}
+
+/// A failed query of a mirror's source: a broker's refusal is the
+/// source's (`source denied: ...`, as the run loop reports one), anything
+/// else stays what it was.
+fn source_denial(e: mirror_kafka::KafkaError) -> anyhow::Error {
+    match e {
+        mirror_kafka::KafkaError::Denied(message) => {
+            anyhow::Error::from(mirror_core::SourceError::Denied(message))
+        }
+        e => anyhow::Error::from(e),
+    }
+}
+
 /// Per-mirror bootstrap watermark. Run in a `spawn_blocking` task
 /// because `mirror_kafka::fetch_high_watermark` uses the synchronous
 /// `BaseConsumer` API under the hood.
 async fn fetch_hwm_for_mirror(mirror: &Mirror) -> Result<u64> {
-    let bootstrap = mirror.source.bootstrap_servers.clone();
+    let conn = source_connection(mirror)?;
     let topic = mirror.topic.clone();
     let partition = mirror.partition as i32;
     let mirror_name = mirror.name.clone();
     let hwm = tokio::task::spawn_blocking(move || {
         mirror_kafka::fetch_high_watermark(
-            &bootstrap,
+            &conn,
             &topic,
             partition,
             std::time::Duration::from_secs(10),
@@ -1040,6 +1137,7 @@ async fn fetch_hwm_for_mirror(mirror: &Mirror) -> Result<u64> {
     })
     .await
     .with_context(|| format!("mirror {mirror_name}: hwm task join"))?
+    .map_err(source_denial)
     .with_context(|| format!("mirror {mirror_name}: fetch high watermark"))?;
     Ok(hwm)
 }
@@ -1050,14 +1148,14 @@ async fn fetch_hwm_for_mirror(mirror: &Mirror) -> Result<u64> {
 /// `bootstrap_hwm` for the suppression threshold. Like `fetch_hwm_for_mirror`,
 /// this hits `BaseConsumer` synchronously under `spawn_blocking`.
 async fn fetch_committed_offset_for_mirror(mirror: &Mirror) -> Result<Option<u64>> {
-    let bootstrap = mirror.source.bootstrap_servers.clone();
+    let conn = source_connection(mirror)?;
     let group_id = mirror.effective_group_id();
     let topic = mirror.topic.clone();
     let partition = mirror.partition as i32;
     let mirror_name = mirror.name.clone();
     let committed = tokio::task::spawn_blocking(move || {
         mirror_kafka::fetch_committed_offset(
-            &bootstrap,
+            &conn,
             &group_id,
             &topic,
             partition,
@@ -1066,6 +1164,7 @@ async fn fetch_committed_offset_for_mirror(mirror: &Mirror) -> Result<Option<u64
     })
     .await
     .with_context(|| format!("mirror {mirror_name}: committed task join"))?
+    .map_err(source_denial)
     .with_context(|| format!("mirror {mirror_name}: fetch committed offset"))?;
     Ok(committed)
 }
@@ -1076,13 +1175,13 @@ async fn fetch_committed_offset_for_mirror(mirror: &Mirror) -> Result<Option<u64
 /// earliest available offset instead of erroring the append-mode
 /// bootstrap gate.
 async fn fetch_low_watermark_for_mirror(mirror: &Mirror) -> Result<u64> {
-    let bootstrap = mirror.source.bootstrap_servers.clone();
+    let conn = source_connection(mirror)?;
     let topic = mirror.topic.clone();
     let partition = mirror.partition as i32;
     let mirror_name = mirror.name.clone();
     let low = tokio::task::spawn_blocking(move || {
         mirror_kafka::fetch_low_watermark(
-            &bootstrap,
+            &conn,
             &topic,
             partition,
             std::time::Duration::from_secs(5),
@@ -1090,6 +1189,7 @@ async fn fetch_low_watermark_for_mirror(mirror: &Mirror) -> Result<u64> {
     })
     .await
     .with_context(|| format!("mirror {mirror_name}: low watermark task join"))?
+    .map_err(source_denial)
     .with_context(|| format!("mirror {mirror_name}: fetch low watermark"))?;
     Ok(low)
 }
@@ -1147,7 +1247,7 @@ async fn spawn_mirror(
     cache: Option<mirror_core::CacheBinding>,
 ) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let source_cfg = KafkaSourceConfig::new(
-        mirror.source.bootstrap_servers.clone(),
+        source_connection(&mirror)?,
         mirror.effective_group_id(),
         mirror.topic.clone(),
         mirror.partition as i32,
@@ -1398,7 +1498,7 @@ async fn spawn_mirror(
         poller = Some(spawn_readiness_poller(
             PollSpec {
                 mirror_name: name.clone(),
-                bootstrap_servers: mirror.source.bootstrap_servers.clone(),
+                connection: source_connection(&mirror)?,
                 topic: mirror.topic.clone(),
                 partition: mirror.partition as i32,
                 commit_handle: commit_handle_for_poller,
@@ -1764,8 +1864,11 @@ async fn open_inner_sink(
     match dest {
         Destination::Kafka(k) => {
             let topic = k.topic.clone().unwrap_or_else(|| mirror.topic.clone());
-            let mut sink_cfg =
-                KafkaSinkConfig::new(k.bootstrap_servers.clone(), topic, mirror.partition as i32);
+            let mut sink_cfg = KafkaSinkConfig::new(
+                destination_connection(mirror, dest, k)?,
+                topic,
+                mirror.partition as i32,
+            );
             sink_cfg.timestamp_mode =
                 timestamp_mode_to_kafka(mirror.timestamp_mode.unwrap_or_default());
             sink_cfg.keys = column_type_to_envelope(mirror.keys.unwrap_or_default().kind);
@@ -1912,6 +2015,19 @@ mirrors:
             assert!(is_transient(e), "{e:#}");
         }
         let fatal = [
+            anyhow::Error::from(MirrorError::Source(SourceError::Denied(
+                "topic ops on k:9092: Topic authorization failed".into(),
+            )))
+            .context("mirror ops"),
+            anyhow::Error::from(MirrorError::Sink(SinkError::Denied(
+                "SASL authentication on k:9092".into(),
+            ))),
+            anyhow::Error::from(SinkError::Denied("topic ops".into()).context("copy(kafka)"))
+                .context("opening tee"),
+            anyhow::Error::from(mirror_kafka::KafkaError::Denied(
+                "consumer group g on k:9092".into(),
+            ))
+            .context("reading the target's last record"),
             anyhow::Error::from(MirrorError::SinkAheadOfSource {
                 sink_offset: 150,
                 source_hwm: 100,

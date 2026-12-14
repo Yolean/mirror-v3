@@ -14,10 +14,12 @@
 //! drop in next to it without touching the test files in
 //! `e2e/tests/`.
 
+pub mod binary;
 pub mod docker;
 pub mod fault;
 pub mod kafka_helpers;
 pub mod mirror_runner;
+pub mod secured_kafka;
 pub mod webhook_receiver;
 
 use async_trait::async_trait;
